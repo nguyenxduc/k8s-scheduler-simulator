@@ -10,6 +10,12 @@ using SimTime = std::int64_t;  // simulated milliseconds
 using NodeId = std::uint32_t;  // dense index into ClusterState's node vector, never reused
 using PodId = std::uint32_t;   // dense index into ClusterState's pod vector
 
+// Input caps, checked when files are parsed. Far past any real cluster (4.3 million cores,
+// 4 PiB of memory, 35 years), and small enough that sums over billions of pods and sums of
+// times cannot overflow int64.
+inline constexpr std::int64_t kMaxResource = std::int64_t{1} << 32;
+inline constexpr SimTime kMaxTimeMs = SimTime{1} << 41;
+
 // Integer resources only: floating point would make placement decisions depend on
 // rounding, which breaks determinism across compilers and platforms.
 struct Resources {

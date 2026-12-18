@@ -143,3 +143,12 @@ TEST_F(PreemptionTest, PlanPicksCheapestNode) {
   EXPECT_EQ(plan->cost, 2);
   EXPECT_FALSE(fallback);
 }
+
+// The DP is a library function: an absurd request must report too_large, never index past
+// its table (the size math once wrapped around int64 and wrote out of bounds).
+TEST_F(PreemptionTest, DpHugeNeedIsTooLarge) {
+  run(100, 0, 256);
+  const DpVictims r = victims_dp(*state, preemptor(106200, 100, std::int64_t{1} << 62), 0, DpConfig{});
+  EXPECT_TRUE(r.too_large);
+  EXPECT_FALSE(r.victims.has_value());
+}

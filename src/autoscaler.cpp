@@ -13,7 +13,8 @@ namespace ksim {
 
 namespace {
 
-std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return (a + b - 1) / b; }
+// a / b rounded up; non-positive demand needs nothing. No `a + b - 1`, which can overflow.
+std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return a <= 0 ? 0 : a / b + (a % b != 0); }
 
 // Buys the type cheapest per unit of the remaining demand's dominant resource until the
 // demand is covered or the cap is hit. Ratios are compared cross-multiplied: no floats.
@@ -53,11 +54,12 @@ std::int64_t min_cover_cost_dp(std::span<const NodeType> types, Resources demand
   too_large = false;
   const std::int64_t need_c = ceil_div(demand.cpu_m, dp.autoscale_cpu_unit_m);
   const std::int64_t need_m = ceil_div(demand.mem_mib, dp.autoscale_mem_unit_mib);
-  const std::int64_t cols = need_m + 1;
-  if ((need_c + 1) > dp.max_cells / cols) {
+  // Checked by division before multiplying, so a huge demand cannot wrap the table size.
+  if (need_c >= dp.max_cells || need_m >= dp.max_cells || need_c + 1 > dp.max_cells / (need_m + 1)) {
     too_large = true;
     return -1;
   }
+  const std::int64_t cols = need_m + 1;
   std::vector<std::int64_t> tc(types.size()), tm(types.size());
   for (std::size_t t = 0; t < types.size(); ++t) {
     tc[t] = types[t].allocatable.cpu_m / dp.autoscale_cpu_unit_m;

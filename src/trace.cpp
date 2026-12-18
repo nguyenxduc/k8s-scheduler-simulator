@@ -111,6 +111,12 @@ std::vector<Pod> read_trace_csv(std::istream& in, std::string_view source_name) 
     if (!pods.empty() && pod.arrival_ms < pods.back().arrival_ms) reader.fail("arrival_ms must be non-decreasing");
     if (pod.duration_ms < 1) reader.fail("duration_ms must be at least 1");
     if (pod.requests.cpu_m < 1 || pod.requests.mem_mib < 1) reader.fail("cpu_m and mem_mib must be at least 1");
+    if (pod.requests.cpu_m > kMaxResource || pod.requests.mem_mib > kMaxResource) {
+      reader.fail("cpu_m and mem_mib must be at most " + std::to_string(kMaxResource));
+    }
+    if (pod.arrival_ms > kMaxTimeMs || pod.duration_ms > kMaxTimeMs) {
+      reader.fail("arrival_ms and duration_ms must be at most " + std::to_string(kMaxTimeMs));
+    }
     if (priority < 0 || priority > kMaxPriority) reader.fail("priority must be in [0, 1000000]");
     pod.priority = static_cast<std::int32_t>(priority);
     pod.labels = to_labels(parse_pairs(f[5], reader));
@@ -161,6 +167,7 @@ std::vector<NodeEvent> read_node_events_csv(std::istream& in, std::string_view s
     NodeEvent e;
     e.time_ms = parse_int(f[0], "time_ms", reader);
     if (e.time_ms < 0) reader.fail("time_ms must not be negative");
+    if (e.time_ms > kMaxTimeMs) reader.fail("time_ms must be at most " + std::to_string(kMaxTimeMs));
     if (!events.empty() && e.time_ms < events.back().time_ms) reader.fail("time_ms must be non-decreasing");
     if (f[1] == "fail") {
       e.action = NodeEvent::Action::Fail;

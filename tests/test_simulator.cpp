@@ -201,3 +201,12 @@ TEST(SimulatorAutoscaleTest, IdleChecksDoNotExtendRun) {
   Summary s = run(in);
   EXPECT_EQ(s.sim_end_ms, 1000);
 }
+
+// A trace that never rebased its clock (epoch milliseconds) would otherwise allocate one
+// timeline row per interval since 1970.
+TEST(SimulatorTest, TimelineRowCapRejected) {
+  StrategyConfig s;
+  s.timeline_interval_ms = 1;
+  SimInput in{cluster(1), {pod(2'000'000, 10, {100, 100})}, {}};
+  EXPECT_THROW(run(in, s), InputError);
+}

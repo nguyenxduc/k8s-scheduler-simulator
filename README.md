@@ -27,7 +27,8 @@ Every number below comes from a command listed in [docs/results.md](docs/results
                          filter  ── NodeSearch (segment tree) finds nodes with room
                                     + selector, taints, anti-affinity, schedulable
                          score   ── least-allocated / most-allocated / balanced
-                                    (parallel over node ranges with a ThreadPool)
+                                    (threads > 1: filter + score run in parallel over
+                                    node-id ranges instead of walking the tree)
                          bind    ── ClusterState (single source of truth, invariants)
                          preempt ── greedy or 2-D knapsack DP victim selection
                                                   ▼
@@ -62,7 +63,8 @@ every node, so large pods find no room and the autoscaler buys more nodes.
 ![Pending pods over time](docs/img/pending.png)
 
 **Scale:** 1,000,000 pods on 10,000 nodes with 8 threads took 960 s, with decision latency
-p50 270 µs and p99 2.7 ms. Both missed the targets (< 5 min, < 1 ms p99). See
+p50 270 µs and p99 2.7 ms. With 8 threads, filter and score use the parallel range scan,
+not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 [docs/results.md](docs/results.md) for the likely cause.
 
 ## Simplifications vs real kube-scheduler
@@ -101,7 +103,8 @@ build/release/bench/ksim_bench
 ```
 
 A strategy file picks the placement (`kube-default`, `first-fit`, `best-fit`, `ffd-batch`),
-node search (`segtree`, `linear`), score weights, preemption (`none`, `greedy`,
+node search (`segtree`, `linear`), `sample_percent` (score only the first N% of feasible
+nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemption (`none`, `greedy`,
 `dp-knapsack`), autoscaler (`greedy`, `dp-cover`), DP grid sizes and thread count. See
 `examples/`. To replay the real Alibaba trace or draw the charts, see
 [tools/README.md](tools/README.md).
@@ -111,7 +114,7 @@ node search (`segtree`, `linear`), score weights, preemption (`none`, `greedy`,
 `ctest --preset debug` runs 136 tests.
 
 - **Brute-force checks:** the preemption DP, the packing DP and the autoscaler cover DP are each compared against exhaustive search on hundreds of random small cases.
-- **Invariants:** in tests, `ClusterState` re-checks after every simulated instant that node allocations equal the sum of their pods' requests, no node is over capacity, and every running pod is on a live node.
+- **Invariants:** with `--check-invariants` (on in most simulator tests), `ClusterState` re-checks after every simulated instant that node allocations equal the sum of their pods' requests, no node is over capacity, and every running pod is on a live node.
 - **Determinism:** the same trace gives a byte-identical `summary.json` (wall-clock fields excluded) across repeated runs and across 1 and 8 threads.
 - **Edge cases:** oversized pods terminate instead of retrying forever, node failures requeue pods and ignore their stale finish events, malformed input files fail with the file and line, and empty traces produce a valid summary.
 - **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded tests, and MSVC with `/W4 /WX`.

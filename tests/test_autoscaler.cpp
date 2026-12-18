@@ -95,3 +95,21 @@ TEST(AutoscalerTest, DpTooLargeFallsBack) {
   EXPECT_TRUE(p.dp_fallback);
   EXPECT_EQ(p.add_per_type, (std::vector<std::uint32_t>{0, 1}));  // greedy's answer
 }
+
+TEST(AutoscalerTest, HugeDemandIsTooLarge) {
+  std::vector<std::uint32_t> counts;
+  bool too_large = false;
+  EXPECT_EQ(min_cover_cost_dp(kSmallLarge, {std::int64_t{1} << 62, std::int64_t{1} << 62}, DpConfig{}, counts,
+                              too_large),
+            -1);
+  EXPECT_TRUE(too_large);
+}
+
+// A wrapped (negative) demand must not produce a negative table size.
+TEST(AutoscalerTest, NegativeDemandCoversNothing) {
+  std::vector<std::uint32_t> counts;
+  bool too_large = false;
+  EXPECT_EQ(min_cover_cost_dp(kSmallLarge, {-2500, -5000000}, DpConfig{}, counts, too_large), 0);
+  EXPECT_FALSE(too_large);
+  EXPECT_EQ(counts, (std::vector<std::uint32_t>{0, 0}));
+}

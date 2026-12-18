@@ -108,3 +108,18 @@ TEST(ConfigTest, ExamplesParse) {
   EXPECT_EQ(s.name, "kube-default");
   EXPECT_THROW(load_cluster_config(dir + "does-not-exist.json"), InputError);
 }
+
+// Integers must be JSON integers that fit the field: nothing is narrowed or wrapped silently.
+TEST(ConfigTest, RejectsNarrowingAndOutOfRange) {
+  EXPECT_THROW(parse_strategy_config(R"({"threads":-1})", "s"), InputError);
+  EXPECT_THROW(parse_strategy_config(R"({"threads":100000})", "s"), InputError);
+  EXPECT_THROW(parse_strategy_config(R"({"dp":{"max_cells":10000000000}})", "s"), InputError);
+  EXPECT_THROW(parse_strategy_config(R"({"timeline_interval_ms":4611686018427387904})", "s"), InputError);
+  EXPECT_THROW(parse_strategy_config(R"({"backoff":{"initial_ms":1.5}})", "s"), InputError);
+  EXPECT_THROW(parse_cluster_config(R"({"node_types":[{"name":"x","cpu_m":1.9,"mem_mib":1}]})", "c"), InputError);
+  EXPECT_THROW(parse_cluster_config(R"({"node_types":[{"name":"x","cpu_m":1,"mem_mib":4611686018427387904}]})", "c"),
+               InputError);
+  EXPECT_THROW(parse_cluster_config(R"({"node_types":[{"name":"x","cpu_m":1,"mem_mib":1,"initial_count":-1}]})", "c"),
+               InputError);
+  EXPECT_THROW(parse_cluster_config(R"({"autoscaler":{"enabled":true,"max_nodes":-1}})", "c"), InputError);
+}

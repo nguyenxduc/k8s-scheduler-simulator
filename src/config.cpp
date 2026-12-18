@@ -6,6 +6,8 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <type_traits>
+#include <utility>
 
 namespace ksim {
 
@@ -21,6 +23,13 @@ template <typename T>
 T get_or(const json& obj, const char* key, T fallback, std::string_view source) {
   auto it = obj.find(key);
   if (it == obj.end()) return fallback;
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    // nlohmann converts 1.9 to 1 and -1 to 4294967295 without a word; refuse both.
+    const bool fits = it->is_number_unsigned()  ? std::in_range<T>(it->template get<std::uint64_t>())
+                      : it->is_number_integer() ? std::in_range<T>(it->template get<std::int64_t>())
+                                                : false;
+    if (!fits) fail(source, std::string("field '") + key + "' must be an integer in range");
+  }
   try {
     return it->get<T>();
   } catch (const json::exception&) {
@@ -57,6 +66,12 @@ void require_positive(std::int64_t value, const char* field, std::string_view so
   if (value <= 0) fail(source, std::string("field '") + field + "' must be positive");
 }
 
+constexpr std::int64_t kMaxCount = 1'000'000;  // node counts and cents per hour
+
+void require_at_most(std::int64_t value, std::int64_t cap, const char* field, std::string_view source) {
+  if (value > cap) fail(source, std::string("field '") + field + "' must be at most " + std::to_string(cap));
+}
+
 std::string read_file(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) throw InputError(path.string() + ":0: cannot open file");
@@ -88,9 +103,13 @@ ClusterConfig parse_cluster_config(std::string_view text, std::string_view sourc
     type.allocatable = {get_or<std::int64_t>(t, "cpu_m", 0, source), get_or<std::int64_t>(t, "mem_mib", 0, source)};
     require_positive(type.allocatable.cpu_m, "cpu_m", source);
     require_positive(type.allocatable.mem_mib, "mem_mib", source);
+    require_at_most(type.allocatable.cpu_m, kMaxResource, "cpu_m", source);
+    require_at_most(type.allocatable.mem_mib, kMaxResource, "mem_mib", source);
     type.hourly_cost_cents = get_or<std::int64_t>(t, "hourly_cost_cents", 0, source);
     if (type.hourly_cost_cents < 0) fail(source, "field 'hourly_cost_cents' must not be negative");
+    require_at_most(type.hourly_cost_cents, kMaxCount, "hourly_cost_cents", source);
     type.initial_count = get_or<std::uint32_t>(t, "initial_count", 0, source);
+    require_at_most(type.initial_count, kMaxCount, "initial_count", source);
     type.labels = get_or<Labels>(t, "labels", {}, source);
     for (const auto& taint : get_or<std::vector<std::string>>(t, "taints", {}, source)) {
       type.taints.push_back(parse_key_value(taint, std::string(source) + ":0: taint: "));
@@ -107,6 +126,9 @@ ClusterConfig parse_cluster_config(std::string_view text, std::string_view sourc
   if (config.autoscaler.enabled) {
     require_positive(config.autoscaler.tick_ms, "tick_ms", source);
     require_positive(config.autoscaler.idle_ms, "idle_ms", source);
+    require_at_most(config.autoscaler.tick_ms, kMaxTimeMs, "tick_ms", source);
+    require_at_most(config.autoscaler.idle_ms, kMaxTimeMs, "idle_ms", source);
+    require_at_most(config.autoscaler.max_nodes, kMaxCount, "max_nodes", source);
     if (config.autoscaler.max_nodes < config.autoscaler.min_nodes) fail(source, "max_nodes must be >= min_nodes");
   }
   return config;
@@ -128,6 +150,12 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   s.score_weights.most_allocated = get_or<std::int64_t>(w, "most_allocated", s.score_weights.most_allocated, source);
   s.score_weights.balanced_allocation =
       get_or<std::int64_t>(w, "balanced_allocation", s.score_weights.balanced_allocation, source);
+  for (const auto& [name, weight] : {std::pair{"least_allocated", s.score_weights.least_allocated},
+                                     std::pair{"most_allocated", s.score_weights.most_allocated},
+                                     std::pair{"balanced_allocation", s.score_weights.balanced_allocation}}) {
+    if (weight < 0) fail(source, std::string("field '") + name + "' must not be negative");
+    require_at_most(weight, kMaxCount, name, source);
+  }
 
   s.preemption = get_or<std::string>(j, "preemption", s.preemption, source);
   require_one_of(s.preemption, {"none", "greedy", "dp-knapsack"}, "preemption", source);
@@ -145,18 +173,26 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   require_positive(s.dp.autoscale_cpu_unit_m, "autoscale_cpu_unit_m", source);
   require_positive(s.dp.autoscale_mem_unit_mib, "autoscale_mem_unit_mib", source);
   require_positive(s.dp.max_cells, "max_cells", source);
+  require_at_most(s.dp.preempt_cpu_unit_m, kMaxResource, "preempt_cpu_unit_m", source);
+  require_at_most(s.dp.preempt_mem_unit_mib, kMaxResource, "preempt_mem_unit_mib", source);
+  require_at_most(s.dp.autoscale_cpu_unit_m, kMaxResource, "autoscale_cpu_unit_m", source);
+  require_at_most(s.dp.autoscale_mem_unit_mib, kMaxResource, "autoscale_mem_unit_mib", source);
+  require_at_most(s.dp.max_cells, 1'000'000'000, "max_cells", source);
 
   const json b = object_or_empty(j, "backoff", source);
   s.backoff.initial_ms = get_or<SimTime>(b, "initial_ms", s.backoff.initial_ms, source);
   s.backoff.max_ms = get_or<SimTime>(b, "max_ms", s.backoff.max_ms, source);
   require_positive(s.backoff.initial_ms, "initial_ms", source);
+  require_at_most(s.backoff.max_ms, kMaxTimeMs, "max_ms", source);
   if (s.backoff.max_ms < s.backoff.initial_ms) fail(source, "backoff max_ms must be >= initial_ms");
 
   s.threads = get_or<std::uint32_t>(j, "threads", s.threads, source);
   if (s.threads == 0) fail(source, "field 'threads' must be at least 1");
+  require_at_most(s.threads, 1024, "threads", source);
   s.seed = get_or<std::uint64_t>(j, "seed", s.seed, source);
   s.timeline_interval_ms = get_or<SimTime>(j, "timeline_interval_ms", s.timeline_interval_ms, source);
   require_positive(s.timeline_interval_ms, "timeline_interval_ms", source);
+  require_at_most(s.timeline_interval_ms, kMaxTimeMs, "timeline_interval_ms", source);
   return s;
 }
 

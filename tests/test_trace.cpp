@@ -111,3 +111,13 @@ TEST(TraceTest, ReadsNodeEvents) {
   std::istringstream bad("time_ms,action,target\n100,explode,x\n");
   EXPECT_THROW(read_node_events_csv(bad, "e.csv"), InputError);
 }
+
+// Values past the caps would overflow the integer resource and time math downstream.
+TEST(TraceTest, RejectsValuesOverCaps) {
+  const std::string h(kHeader);
+  EXPECT_NE(error_of(h + "0,1,100,4611686018427395840,0,,,,\n").find("t.csv:2:"), std::string::npos);
+  EXPECT_NE(error_of(h + "0,1,4294967297,1,0,,,,\n").find("t.csv:2:"), std::string::npos);
+  EXPECT_NE(error_of(h + "2199023255553,1,1,1,0,,,,\n").find("t.csv:2:"), std::string::npos);
+  EXPECT_NE(error_of(h + "0,2199023255553,1,1,0,,,,\n").find("t.csv:2:"), std::string::npos);
+  EXPECT_TRUE(error_of(h + "0,1,4294967296,4294967296,0,,,,\n").empty());  // exactly at the cap
+}

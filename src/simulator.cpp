@@ -204,7 +204,11 @@ void Simulator::schedule_cycle_at(SimTime when) {
 }
 
 void Simulator::sample_until(SimTime now) {
+  constexpr SimTime kMaxTimelineRows = 1'000'000;
   while (next_sample_ <= now) {
+    if (next_sample_ / strategy_.timeline_interval_ms >= kMaxTimelineRows) {
+      throw InputError("timeline would exceed 1,000,000 rows; raise timeline_interval_ms or rebase the trace");
+    }
     metrics_.add_timeline_row(snapshot(next_sample_));
     next_sample_ += strategy_.timeline_interval_ms;
   }

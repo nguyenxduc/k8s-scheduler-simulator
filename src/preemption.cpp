@@ -17,7 +17,8 @@ std::vector<PodId> eligible_victims(const ClusterState& state, const Pod& preemp
   return eligible;
 }
 
-std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return a <= 0 ? 0 : (a + b - 1) / b; }
+// a / b rounded up; no `a + b - 1`, which overflows for a near INT64_MAX.
+std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return a <= 0 ? 0 : a / b + (a % b != 0); }
 
 std::int64_t total_cost(const ClusterState& state, const std::vector<PodId>& victims) {
   std::int64_t cost = 0;
@@ -64,10 +65,14 @@ DpVictims victims_dp(const ClusterState& state, const Pod& preemptor, NodeId nod
   const std::int64_t need_m = ceil_div(missing.mem_mib, dp.preempt_mem_unit_mib);
   if (need_c == 0 && need_m == 0) return {std::vector<PodId>{}, false};
 
-  const std::int64_t width = need_m + 1;
-  const std::int64_t cells = (need_c + 1) * width;
+  // Size checks by division, before any multiplication: a product of huge needs would wrap
+  // around int64 and size the tables smaller than the loops below index.
   const auto n = static_cast<std::int64_t>(items.size());
-  if (n * cells > dp.max_cells) return {std::nullopt, true};
+  if (need_c >= dp.max_cells || need_m >= dp.max_cells) return {std::nullopt, true};
+  const std::int64_t width = need_m + 1;
+  if (need_c + 1 > dp.max_cells / width) return {std::nullopt, true};
+  const std::int64_t cells = (need_c + 1) * width;  // <= max_cells
+  if (n > dp.max_cells / cells) return {std::nullopt, true};
 
   constexpr std::int64_t kInf = std::numeric_limits<std::int64_t>::max() / 4;
   // dp[c][m] = minimum cost to free at least c CPU units and m memory units with the items
