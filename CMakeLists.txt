@@ -27,6 +27,7 @@ endfunction()
 add_library(ksim_core STATIC
   src/types.cpp
   src/cluster_state.cpp
+  src/event_queue.cpp
 )
 target_include_directories(ksim_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ksim_core PUBLIC nlohmann_json::nlohmann_json)
