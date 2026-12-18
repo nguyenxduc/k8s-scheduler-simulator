@@ -1,0 +1,13 @@
+{
+  "node_types": [
+    {
+      "name": "small",
+      "cpu_m": 4000,
+      "mem_mib": 16384,
+      "hourly_cost_cents": 20,
+      "initial_count": 10000,
+      "zones": ["a", "b", "c"]
+    }
+  ],
+  "autoscaler": { "enabled": false }
+}

@@ -28,7 +28,9 @@ struct DpVictims {
 // Exact minimum-cost victim set: a 0/1 knapsack in "cover" form over two dimensions
 // (free at least the missing CPU and memory, minimizing total victim cost). Resources are
 // quantized to DpConfig units: the missing amount rounds up and what a victim frees rounds
-// down, so every answer is a valid preemption.
+// down, so every answer is a valid preemption. It is exact on that unit grid only: with
+// many small victims the rounding can lose enough capacity that greedy, which works on exact
+// amounts, finds a cheaper set (see bench_preemption.cpp; finer units close the gap).
 DpVictims victims_dp(const ClusterState& state, const Pod& preemptor, NodeId node, const DpConfig& dp);
 
 struct PreemptionPlan {

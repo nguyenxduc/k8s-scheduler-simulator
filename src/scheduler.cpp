@@ -98,32 +98,30 @@ std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {
   };
 
   constexpr std::size_t kParallelThreshold = 64;  // below this, thread hand-off costs more than it saves
-  if (pool_ != nullptr && pool_->size() > 1) {
-    std::vector<NodeId> candidates;  // resource-feasible, ascending id
-    search_.for_each_fit(pod.requests, [&](NodeId n) {
-      candidates.push_back(n);
-      return true;
-    });
-    if (candidates.size() >= kParallelThreshold) {
-      // Filter and score in parallel into per-index slots, then reduce sequentially in id
-      // order. Applying the sampling limit during the reduce gives exactly the sequential
-      // answer, whatever the thread count.
-      std::vector<std::uint8_t> pass(candidates.size());
-      std::vector<std::int64_t> score(candidates.size());
-      pool_->parallel_for(candidates.size(), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t i = begin; i < end; ++i) {
-          pass[i] = passes_all_filters(state_, pod, candidates[i]) ? 1 : 0;
-          if (pass[i]) score[i] = weighted_score(state_, pod, candidates[i], config_.score_weights);
-        }
-      });
-      std::size_t taken = 0;
-      for (std::size_t i = 0; i < candidates.size() && taken < limit; ++i) {
-        if (!pass[i]) continue;
-        ++taken;
-        consider(candidates[i], score[i]);
+  if (pool_ != nullptr && pool_->size() > 1 && state_.alive_node_count() >= kParallelThreshold) {
+    // Each thread filters and scores a contiguous range of node ids into per-node slots;
+    // then one sequential reduce in id order applies the sampling limit. passes_all_filters
+    // includes the alive and resource checks the node search would prune with, so this
+    // visits the same nodes in the same order as the sequential path: identical answer for
+    // any thread count. The tree walk is skipped here because it is serial, and a parallel
+    // scan of cheap resource checks costs less than walking the tree to every leaf.
+    const std::size_t n = state_.node_count();
+    std::vector<std::uint8_t> pass(n);
+    std::vector<std::int64_t> score(n);
+    pool_->parallel_for(n, [&](std::size_t begin, std::size_t end) {
+      for (std::size_t i = begin; i < end; ++i) {
+        const auto id = static_cast<NodeId>(i);
+        pass[i] = passes_all_filters(state_, pod, id) ? 1 : 0;
+        if (pass[i]) score[i] = weighted_score(state_, pod, id, config_.score_weights);
       }
-      return best;
+    });
+    std::size_t taken = 0;
+    for (std::size_t i = 0; i < n && taken < limit; ++i) {
+      if (!pass[i]) continue;
+      ++taken;
+      consider(static_cast<NodeId>(i), score[i]);
     }
+    return best;
   }
 
   std::size_t taken = 0;
