@@ -104,6 +104,28 @@ TEST_F(SchedulerTest, BatchKeepsInputOrder) {
   EXPECT_EQ(r[1].node, std::nullopt);
 }
 
+TEST_F(SchedulerTest, SchedulerPreempts) {
+  init(1);
+  occupy(0, {2000, 1024});
+  occupy(0, {2000, 1024});
+  PodId high = pod({2000, 1024}, 1000);
+  ScheduleResult r = scheduler().schedule_one(high, 0);
+  EXPECT_EQ(r.node, NodeId{0});
+  EXPECT_EQ(r.preempted.size(), 1u);
+  EXPECT_EQ(state->pod(r.preempted[0]).state, PodState::Pending);
+  EXPECT_EQ(state->pod(high).state, PodState::Running);
+  EXPECT_EQ(state->check_invariants(), std::nullopt);
+}
+
+TEST_F(SchedulerTest, PreemptionNoneLeavesPending) {
+  config.preemption = "none";
+  init(1);
+  occupy(0, {4000, 1024});
+  ScheduleResult r = scheduler().schedule_one(pod({2000, 1024}, 1000), 0);
+  EXPECT_EQ(r.node, std::nullopt);
+  EXPECT_TRUE(r.preempted.empty());
+}
+
 TEST_F(SchedulerTest, ObserverSeesEachDecision) {
   init(1);
   Scheduler& s = scheduler();

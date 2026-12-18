@@ -1,6 +1,7 @@
 #include "ksim/scheduler.hpp"
 
 #include "ksim/plugins.hpp"
+#include "ksim/preemption.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -32,7 +33,23 @@ ScheduleResult Scheduler::decide(PodId pod_id, SimTime now) {
   if (auto node = select_node(pod)) {
     state_.bind(pod_id, *node, now);
     result.node = node;
+    return result;
   }
+  if (config_.preemption == "none") return result;
+
+  // PostFilter: only nodes that pass every non-resource filter can be helped by evicting pods.
+  std::vector<NodeId> candidates;
+  for (NodeId n = 0; n < state_.node_count(); ++n) {
+    if (passes_non_resource_filters(state_, pod, n)) candidates.push_back(n);
+  }
+  auto plan = plan_preemption(state_, pod, config_.preemption, config_.dp, candidates, result.dp_fallback);
+  if (!plan) return result;
+  // Simplification vs kube-scheduler: victims leave immediately (no graceful termination)
+  // and the preemptor binds in the same decision.
+  for (PodId victim : plan->victims) state_.unbind(victim);
+  state_.bind(pod_id, plan->node, now);
+  result.node = plan->node;
+  result.preempted = std::move(plan->victims);
   return result;
 }
 

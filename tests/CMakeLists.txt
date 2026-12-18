@@ -13,6 +13,7 @@ add_executable(ksim_tests
   test_scheduler.cpp
   test_simulator.cpp
   test_cli.cpp
+  test_preemption.cpp
 )
 target_link_libraries(ksim_tests PRIVATE ksim_core ksim_cli GTest::gtest_main)
 target_compile_definitions(ksim_tests PRIVATE KSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
