@@ -7,6 +7,7 @@
 #include "ksim/trace.hpp"
 
 #include <charconv>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -27,6 +28,7 @@ constexpr const char* kUsage =
     "           [--anti-affinity-percent P]\n"
     "  ksim run --cluster FILE --trace FILE --strategy FILE [--node-events FILE] [--out DIR]\n"
     "           [--check-invariants]\n"
+    "  ksim compare --cluster FILE --trace FILE --strategy A --strategy B [...] [--node-events FILE]\n"
     "  ksim --help\n";
 
 struct UsageError : std::runtime_error {
@@ -134,6 +136,35 @@ int cmd_run(std::span<const std::string_view> args, std::ostream& out) {
   return 0;
 }
 
+int cmd_compare(std::span<const std::string_view> args, std::ostream& out) {
+  const Flags f(args, {"--cluster", "--trace", "--strategy", "--node-events"}, {});
+  const std::vector<std::string> strategy_paths = f.all("--strategy");
+  if (strategy_paths.size() < 2) throw UsageError("compare needs at least two --strategy files");
+  f.required("--cluster");
+  f.required("--trace");
+  const SimInput input = load_input(f);
+  std::vector<StrategyConfig> strategies;
+  for (const auto& path : strategy_paths) strategies.push_back(load_strategy_config(path));
+
+  char line[256];
+  std::snprintf(line, sizeof line, "%-16s %10s %14s %12s %15s %9s %9s %11s %9s %16s %13s\n", "strategy", "scheduled",
+                "unschedulable", "preemptions", "pending_p99_ms", "cpu_util", "mem_util", "nodes_peak", "cost_usd",
+                "decision_p99_us", "dp_fallbacks");
+  out << line;
+  for (const StrategyConfig& strategy : strategies) {
+    Simulator sim(input, strategy);
+    const Summary s = sim.run();
+    std::snprintf(line, sizeof line, "%-16s %10llu %14llu %12llu %15lld %9.3f %9.3f %11u %9.2f %16llu %13llu\n",
+                  strategy.name.c_str(), static_cast<unsigned long long>(s.pods_scheduled),
+                  static_cast<unsigned long long>(s.pods_unschedulable), static_cast<unsigned long long>(s.preemptions),
+                  static_cast<long long>(s.pending_ms_p99), s.cpu_util_avg, s.mem_util_avg, s.nodes_peak,
+                  s.cost_dollars, static_cast<unsigned long long>(s.wall.decision_us_p99),
+                  static_cast<unsigned long long>(s.dp_fallbacks));
+    out << line;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err) {
@@ -147,6 +178,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
     }
     if (command == "gen") return cmd_gen(rest, out);
     if (command == "run") return cmd_run(rest, out);
+    if (command == "compare") return cmd_compare(rest, out);
     throw UsageError("unknown command '" + std::string(command) + "'");
   } catch (const UsageError& e) {
     err << "ksim: " << e.what() << '\n' << kUsage;

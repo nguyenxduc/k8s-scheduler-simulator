@@ -91,6 +91,30 @@ TEST_F(CliTest, HelpExit0) {
   EXPECT_NE(r.out.find("ksim run"), std::string::npos);
 }
 
+TEST_F(CliTest, CompareTable) {
+  const std::string trace = gen_trace(100);
+  CliRun r = cli({"compare", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                  kSrc + "/examples/strategy-default.json", "--strategy", kSrc + "/examples/strategy-dp.json"});
+  ASSERT_EQ(r.code, 0) << r.err;
+  std::istringstream lines(r.out);
+  std::string header, first, second;
+  std::getline(lines, header);
+  std::getline(lines, first);
+  std::getline(lines, second);
+  EXPECT_EQ(header.rfind("strategy", 0), 0u) << r.out;
+  EXPECT_NE(header.find("decision_p99_us"), std::string::npos) << r.out;
+  EXPECT_EQ(first.rfind("kube-default", 0), 0u) << r.out;
+  EXPECT_EQ(second.rfind("dp", 0), 0u) << r.out;
+}
+
+TEST_F(CliTest, CompareNeedsTwo) {
+  const std::string trace = gen_trace(10);
+  CliRun r = cli({"compare", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                  kSrc + "/examples/strategy-default.json"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("at least two"), std::string::npos) << r.err;
+}
+
 TEST_F(CliTest, BadTraceExit2) {
   CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", kSrc + "/tests/data/bad-trace.csv",
                   "--strategy", kSrc + "/examples/strategy-default.json"});

@@ -1,0 +1,7 @@
+{
+  "name": "first-fit",
+  "placement": "first-fit",
+  "search": "segtree",
+  "preemption": "greedy",
+  "autoscaler": "greedy"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "ffd-batch",
+  "placement": "ffd-batch",
+  "search": "segtree",
+  "preemption": "greedy",
+  "autoscaler": "greedy"
+}
