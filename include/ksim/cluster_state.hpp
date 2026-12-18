@@ -45,6 +45,10 @@ class ClusterState {
   std::size_t node_count() const { return nodes_.size(); }
   std::size_t pod_count() const { return pods_.size(); }
   std::uint32_t alive_node_count() const { return alive_count_; }
+  // Kept incrementally so per-event utilization costs O(1), not O(nodes).
+  Resources total_allocated() const { return total_allocated_; }
+  Resources total_allocatable() const { return total_allocatable_; }  // alive nodes only
+  std::size_t running_pod_count() const { return running_count_; }
   std::span<const NodeType> types() const { return types_; }
 
   // Called after any change to a node's allocation or liveness (keeps search indexes in sync).
@@ -63,6 +67,9 @@ class ClusterState {
   std::vector<Node> nodes_;
   std::vector<Pod> pods_;
   std::uint32_t alive_count_ = 0;
+  std::size_t running_count_ = 0;
+  Resources total_allocated_;
+  Resources total_allocatable_;
   // Key "<topology_key>=<value>|<label_key>=<label_value>" -> running pod count.
   std::unordered_map<std::string, std::int32_t> anti_affinity_index_;
   std::function<void(NodeId)> listener_;

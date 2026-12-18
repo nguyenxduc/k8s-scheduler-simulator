@@ -1,0 +1,136 @@
+#include "ksim/generator.hpp"
+#include "ksim/simulator.hpp"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+using namespace ksim;
+
+namespace {
+
+ClusterConfig cluster(std::uint32_t nodes, Resources alloc = {4000, 8192}) {
+  NodeType t;
+  t.name = "n";
+  t.allocatable = alloc;
+  t.initial_count = nodes;
+  ClusterConfig c;
+  c.node_types = {t};
+  return c;
+}
+
+Pod pod(SimTime arrival, SimTime duration, Resources req, std::int32_t priority = 0) {
+  Pod p;
+  p.arrival_ms = arrival;
+  p.duration_ms = duration;
+  p.requests = req;
+  p.priority = priority;
+  return p;
+}
+
+Summary run(SimInput input, StrategyConfig strategy = {}) {
+  Simulator sim(std::move(input), std::move(strategy), SimOptions{.check_invariants = true});
+  return sim.run();
+}
+
+}  // namespace
+
+TEST(SimulatorTest, RunsToCompletion) {
+  SimInput in{cluster(2), {}, {}};
+  for (int i = 0; i < 10; ++i) in.pods.push_back(pod(i * 10, 100, {500, 512}));
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_total, 10u);
+  EXPECT_EQ(s.pods_scheduled, 10u);
+  EXPECT_EQ(s.pods_unschedulable, 0u);
+  EXPECT_EQ(s.sim_end_ms, 190);
+  EXPECT_GT(s.cpu_util_avg, 0.0);
+}
+
+TEST(SimulatorTest, EmptyTrace) {
+  Summary s = run(SimInput{cluster(1), {}, {}});
+  EXPECT_EQ(s.pods_total, 0u);
+  EXPECT_EQ(s.pods_scheduled, 0u);
+  EXPECT_EQ(s.sim_end_ms, 0);
+  EXPECT_EQ(s.cpu_util_avg, 0.0);
+}
+
+TEST(SimulatorTest, ZeroNodes) {
+  SimInput in{cluster(0), {pod(0, 10, {1, 1})}, {}};
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_unschedulable, 1u);
+  EXPECT_EQ(s.nodes_peak, 0u);
+}
+
+TEST(SimulatorTest, OversizedPodTerminates) {
+  SimInput in{cluster(2), {pod(0, 10, {999999, 1}), pod(5, 10, {100, 100})}, {}};
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_unschedulable, 1u);
+  EXPECT_EQ(s.pods_scheduled, 1u);
+}
+
+TEST(SimulatorTest, NodeFailureRequeuesPods) {
+  StrategyConfig first_fit;
+  first_fit.placement = "first-fit";  // put both pods on node 0
+  SimInput in{cluster(2), {pod(0, 1000, {1000, 1024}), pod(0, 1000, {1000, 1024})},
+              {NodeEvent{100, NodeEvent::Action::Fail, "n-0"}}};
+  Simulator sim(in, first_fit, SimOptions{.check_invariants = true});
+  Summary s = sim.run();
+  EXPECT_EQ(s.pods_scheduled, 2u);
+  EXPECT_EQ(s.pods_unschedulable, 0u);
+  // Rebound at 100 on node 1; the stale finishes at 1000 must be ignored.
+  EXPECT_EQ(s.sim_end_ms, 1100);
+  for (PodId p = 0; p < 2; ++p) EXPECT_EQ(sim.state().pod(p).state, PodState::Succeeded);
+  EXPECT_FALSE(sim.state().node(0).alive);
+}
+
+TEST(SimulatorTest, NodeEventAddsCapacity) {
+  SimInput in{cluster(0), {pod(0, 10, {100, 100})}, {NodeEvent{50, NodeEvent::Action::Add, "n"}}};
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_scheduled, 1u);
+  EXPECT_EQ(s.nodes_added, 1u);
+  EXPECT_EQ(s.pending_ms_p99, 50 + 1000);  // retried after one backoff once the node appears
+}
+
+TEST(SimulatorTest, UnknownNodeEventRejected) {
+  SimInput in{cluster(1), {}, {NodeEvent{5, NodeEvent::Action::Fail, "nope"}}};
+  Simulator sim(in, StrategyConfig{});
+  EXPECT_THROW(sim.run(), InputError);
+}
+
+TEST(SimulatorTest, FinishFreesCapacityForSameTimeArrival) {
+  SimInput in{cluster(1), {pod(0, 1000, {4000, 8192}), pod(1000, 1000, {4000, 8192})}, {}};
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_scheduled, 2u);
+  EXPECT_EQ(s.pending_ms_p99, 0);
+  EXPECT_EQ(s.sim_end_ms, 2000);
+}
+
+TEST(SimulatorTest, BackoffRetriesAfterChange) {
+  SimInput in{cluster(1), {pod(0, 5000, {4000, 8192}), pod(0, 1000, {4000, 8192})}, {}};
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_scheduled, 2u);
+  EXPECT_EQ(s.pending_ms_p99, 6000);  // A finishes at 5000, B waits one 1000 ms backoff
+  EXPECT_EQ(s.sim_end_ms, 7000);
+}
+
+TEST(SimulatorTest, TimelineSampled) {
+  StrategyConfig st;
+  st.timeline_interval_ms = 100;
+  SimInput in{cluster(1), {pod(0, 250, {2000, 4096})}, {}};
+  Simulator sim(in, st);
+  sim.run();
+  const auto& rows = sim.timeline();
+  ASSERT_EQ(rows.size(), 3u);  // t = 0, 100, 200 (end at 250)
+  EXPECT_EQ(rows[1].time_ms, 100);
+  EXPECT_DOUBLE_EQ(rows[1].cpu_util, 0.5);
+  EXPECT_EQ(rows[1].running_pods, 1u);
+}
+
+TEST(SimulatorTest, DeterministicAcrossRuns) {
+  GeneratorConfig g;
+  g.pods = 2000;
+  g.seed = 42;
+  SimInput in{cluster(10), generate_trace(g), {}};
+  EXPECT_EQ(summary_to_json_without_wall(run(in)), summary_to_json_without_wall(run(in)));
+}

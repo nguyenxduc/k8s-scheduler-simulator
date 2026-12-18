@@ -33,6 +33,7 @@ NodeId ClusterState::add_node(std::uint32_t type_index, SimTime now) {
   std::uint32_t& added = added_per_type_[type_index];
   if (!type.zones.empty()) node.labels["zone"] = type.zones[added % type.zones.size()];
   ++added;
+  total_allocatable_ += node.allocatable;
   nodes_.push_back(std::move(node));
   ++alive_count_;
   notify(nodes_.back().id);
@@ -57,6 +58,8 @@ void ClusterState::bind(PodId pod_id, NodeId node_id, SimTime now) {
   pod.node = node_id;
   if (!pod.first_bind_ms) pod.first_bind_ms = now;
   node.allocated += pod.requests;
+  total_allocated_ += pod.requests;
+  ++running_count_;
   node.pods.push_back(pod_id);
   ++node.generation;
   index_pod(pod, node_id, +1);
@@ -71,6 +74,8 @@ void ClusterState::release(PodId pod_id) {
   NodeId node_id = *pod.node;
   Node& node = nodes_[node_id];
   node.allocated -= pod.requests;
+  total_allocated_ -= pod.requests;
+  --running_count_;
   std::erase(node.pods, pod_id);
   ++node.generation;
   index_pod(pod, node_id, -1);
@@ -97,6 +102,7 @@ std::vector<PodId> ClusterState::fail_node(NodeId node_id, SimTime now) {
   std::sort(evicted.begin(), evicted.end());
   for (PodId p : evicted) unbind(p);
   node.alive = false;
+  total_allocatable_ -= node.allocatable;
   node.removed_ms = now;
   --alive_count_;
   notify(node_id);
@@ -111,6 +117,7 @@ void ClusterState::remove_node(NodeId node_id, SimTime now) {
   node.alive = false;
   node.removed_ms = now;
   --alive_count_;
+  total_allocatable_ -= node.allocatable;
   notify(node_id);
 }
 

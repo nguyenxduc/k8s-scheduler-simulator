@@ -112,6 +112,20 @@ TEST_F(ClusterStateTest, AntiAffinityCounts) {
   EXPECT_EQ(state.anti_affinity_count("zone", "a", {"app", "web"}), 0);
 }
 
+TEST_F(ClusterStateTest, TotalsTracked) {
+  state.add_node(0, 0);
+  state.add_node(0, 0);
+  PodId p = state.add_pod(make_pod({1000, 1024}));
+  state.bind(p, 0, 0);
+  EXPECT_EQ(state.total_allocatable(), (Resources{8000, 16384}));
+  EXPECT_EQ(state.total_allocated(), (Resources{1000, 1024}));
+  EXPECT_EQ(state.running_pod_count(), 1u);
+  state.fail_node(0, 1);
+  EXPECT_EQ(state.total_allocatable(), (Resources{4000, 8192}));
+  EXPECT_EQ(state.total_allocated(), (Resources{0, 0}));
+  EXPECT_EQ(state.running_pod_count(), 0u);
+}
+
 TEST_F(ClusterStateTest, ListenerCalledOnBind) {
   state.add_node(0, 0);
   state.add_node(0, 0);

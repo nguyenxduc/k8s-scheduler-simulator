@@ -1,0 +1,52 @@
+#pragma once
+
+#include "ksim/cluster_state.hpp"
+#include "ksim/config.hpp"
+#include "ksim/node_search.hpp"
+
+#include <chrono>
+#include <functional>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace ksim {
+
+class ThreadPool;  // parallel filter/score (optional)
+
+struct ScheduleResult {
+  std::optional<NodeId> node;     // set when the pod was bound
+  std::vector<PodId> preempted;   // pods evicted to make room
+  bool dp_fallback = false;       // DP preemption fell back to greedy
+};
+
+// One scheduling decision per pod, in kube-scheduler's order:
+// find feasible nodes (NodeSearch + filters) -> score -> pick -> bind.
+class Scheduler {
+ public:
+  Scheduler(ClusterState& state, StrategyConfig config, NodeSearch& search, ThreadPool* pool = nullptr);
+
+  ScheduleResult schedule_one(PodId pod, SimTime now);  // binds on success
+  // Result i belongs to input pod i.
+  std::vector<ScheduleResult> schedule_batch(std::span<const PodId> pods, SimTime now);
+
+  // Called with the wall-clock duration of every schedule_one decision.
+  void set_decision_observer(std::function<void(std::chrono::nanoseconds)> observer) {
+    observer_ = std::move(observer);
+  }
+
+ private:
+  ScheduleResult decide(PodId pod, SimTime now);
+  std::optional<NodeId> select_node(const Pod& pod) const;
+  std::optional<NodeId> select_scored(const Pod& pod) const;
+  std::optional<NodeId> select_first_fit(const Pod& pod) const;
+  std::optional<NodeId> select_best_fit(const Pod& pod) const;
+
+  ClusterState& state_;
+  StrategyConfig config_;
+  NodeSearch& search_;
+  ThreadPool* pool_;
+  std::function<void(std::chrono::nanoseconds)> observer_;
+};
+
+}  // namespace ksim
