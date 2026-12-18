@@ -9,3 +9,5 @@ CMakeUserPresets.json
 results/
 data/
 __pycache__/
+.omc/
+.superpowers/

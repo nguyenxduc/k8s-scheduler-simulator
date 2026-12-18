@@ -1,0 +1,9 @@
+add_executable(ksim_tests
+  test_types.cpp
+)
+target_link_libraries(ksim_tests PRIVATE ksim_core GTest::gtest_main)
+target_compile_definitions(ksim_tests PRIVATE KSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ksim_set_warnings(ksim_tests)
+
+include(GoogleTest)
+gtest_discover_tests(ksim_tests DISCOVERY_TIMEOUT 60)

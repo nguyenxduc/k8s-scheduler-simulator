@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+
+namespace ksim {
+
+using SimTime = std::int64_t;  // simulated milliseconds
+using NodeId = std::uint32_t;  // dense index into ClusterState's node vector, never reused
+using PodId = std::uint32_t;   // dense index into ClusterState's pod vector
+
+// Integer resources only: floating point would make placement decisions depend on
+// rounding, which breaks determinism across compilers and platforms.
+struct Resources {
+  std::int64_t cpu_m = 0;    // millicores
+  std::int64_t mem_mib = 0;  // MiB
+
+  friend bool operator==(const Resources&, const Resources&) = default;
+};
+
+inline Resources operator+(Resources a, Resources b) { return {a.cpu_m + b.cpu_m, a.mem_mib + b.mem_mib}; }
+inline Resources operator-(Resources a, Resources b) { return {a.cpu_m - b.cpu_m, a.mem_mib - b.mem_mib}; }
+inline Resources& operator+=(Resources& a, Resources b) { return a = a + b; }
+inline Resources& operator-=(Resources& a, Resources b) { return a = a - b; }
+
+// True when `need` fits in `available` in every dimension.
+inline bool fits_in(Resources need, Resources available) {
+  return need.cpu_m <= available.cpu_m && need.mem_mib <= available.mem_mib;
+}
+
+struct KeyValue {
+  std::string key;
+  std::string value;
+
+  friend bool operator==(const KeyValue&, const KeyValue&) = default;
+};
+
+// std::map rather than unordered_map: iteration order is part of the output (CSV, JSON),
+// so it must be deterministic.
+using Labels = std::map<std::string, std::string>;
+
+}  // namespace ksim
