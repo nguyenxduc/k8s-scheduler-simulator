@@ -45,6 +45,8 @@ class Simulator {
   void schedule_cycle_at(SimTime when);
   void sample_until(SimTime now);
   TimelineRow snapshot(SimTime at) const;
+  void watch_idle(NodeId node, SimTime now);
+  bool autoscale(SimTime now);  // true if nodes were added
 
   SimInput input_;
   StrategyConfig strategy_;
@@ -59,6 +61,8 @@ class Simulator {
   std::set<SimTime> pending_cycles_;
   std::vector<bool> first_bind_recorded_;
   SimTime next_sample_ = 0;
+  bool tick_pending_ = false;
+  std::size_t idle_checks_queued_ = 0;
   bool ran_ = false;
 };
 

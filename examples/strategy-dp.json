@@ -3,5 +3,5 @@
   "placement": "kube-default",
   "search": "segtree",
   "preemption": "dp-knapsack",
-  "autoscaler": "greedy"
+  "autoscaler": "dp-cover"
 }

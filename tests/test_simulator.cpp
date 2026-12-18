@@ -151,3 +151,53 @@ TEST(SimulatorTest, DeterministicAcrossRuns) {
   SimInput in{cluster(10), generate_trace(g), {}};
   EXPECT_EQ(summary_to_json_without_wall(run(in)), summary_to_json_without_wall(run(in)));
 }
+
+namespace {
+
+ClusterConfig autoscaled(std::uint32_t initial, std::uint32_t min_nodes, std::uint32_t max_nodes) {
+  ClusterConfig c = cluster(initial);
+  c.node_types[0].hourly_cost_cents = 20;
+  c.autoscaler = AutoscalerConfig{.enabled = true, .min_nodes = min_nodes, .max_nodes = max_nodes,
+                                  .tick_ms = 1000, .idle_ms = 5000};
+  return c;
+}
+
+}  // namespace
+
+TEST(SimulatorAutoscaleTest, ScalesUpWhenFull) {
+  std::vector<Pod> pods;
+  for (int i = 0; i < 10; ++i) pods.push_back(pod(i, 60000, {2000, 1024}));
+  Simulator sim(SimInput{autoscaled(0, 0, 20), pods, {}}, {}, SimOptions{.check_invariants = true});
+  Summary s = sim.run();
+  EXPECT_GT(s.nodes_added, 0u);
+  EXPECT_LE(s.nodes_peak, 20u);
+  EXPECT_EQ(s.pods_scheduled, 10u);
+  EXPECT_EQ(s.pods_unschedulable, 0u);
+}
+
+TEST(SimulatorAutoscaleTest, ScalesDownWhenIdle) {
+  std::vector<Pod> pods;
+  for (int i = 0; i < 10; ++i) pods.push_back(pod(0, 10000, {2000, 1024}));
+  pods.push_back(pod(60000, 1000, {100, 100}));  // keeps the run going past the idle period
+  Simulator sim(SimInput{autoscaled(1, 1, 20), pods, {}}, {}, SimOptions{.check_invariants = true});
+  Summary s = sim.run();
+  EXPECT_GT(s.nodes_removed, 0u);
+  EXPECT_EQ(s.pods_scheduled, 11u);
+  EXPECT_GE(sim.state().alive_node_count(), 1u);  // min_nodes kept
+}
+
+TEST(SimulatorAutoscaleTest, OversizedPodDoesNotScaleForever) {
+  SimInput in{autoscaled(1, 0, 50), {pod(0, 10, {999999, 1}), pod(5, 10, {100, 100})}, {}};
+  Summary s = run(in);  // must terminate
+  EXPECT_EQ(s.nodes_added, 0u);
+  EXPECT_EQ(s.pods_unschedulable, 1u);
+  EXPECT_EQ(s.pods_scheduled, 1u);
+}
+
+TEST(SimulatorAutoscaleTest, IdleChecksDoNotExtendRun) {
+  // Scale-down checks after the last pod cannot create work; billing that tail would skew
+  // cost and utilization, so the run ends with the workload.
+  SimInput in{autoscaled(2, 0, 10), {pod(0, 1000, {100, 100})}, {}};
+  Summary s = run(in);
+  EXPECT_EQ(s.sim_end_ms, 1000);
+}

@@ -1,4 +1,6 @@
 #include "ksim/simulator.hpp"
+
+#include "ksim/autoscaler.hpp"
 #include "ksim/thread_pool.hpp"
 
 #include <chrono>
@@ -35,7 +37,7 @@ Summary Simulator::run() {
   const auto wall_start = std::chrono::steady_clock::now();
 
   for (std::uint32_t t = 0; t < state_.types().size(); ++t) {
-    for (std::uint32_t k = 0; k < state_.types()[t].initial_count; ++k) state_.add_node(t, 0);
+    for (std::uint32_t k = 0; k < state_.types()[t].initial_count; ++k) watch_idle(state_.add_node(t, 0), 0);
   }
   metrics_.on_alive_count(state_.alive_node_count());
 
@@ -60,7 +62,9 @@ Summary Simulator::run() {
   }
 
   SimTime last_t = 0;
-  while (!events_.empty()) {
+  // Idle checks only remove nodes and never create work: once they are all that is left, the
+  // workload is over and the run ends, so an empty tail is not billed or averaged in.
+  while (events_.size() > idle_checks_queued_) {
     const SimTime t = events_.top().time;
     sample_until(t);
     metrics_.accumulate(t - last_t, state_.total_allocated(), state_.total_allocatable());
@@ -94,7 +98,9 @@ void Simulator::apply(const Event& e, SimTime now, bool& cluster_changed) {
       const Pod& pod = state_.pod(e.target);
       // A finish scheduled for an earlier run of a preempted or evicted pod is stale.
       if (pod.state != PodState::Running || pod.generation != e.generation) break;
+      const NodeId node = *pod.node;
       state_.finish(e.target);
+      watch_idle(node, now);
       cluster_changed = true;
       break;
     }
@@ -106,17 +112,55 @@ void Simulator::apply(const Event& e, SimTime now, bool& cluster_changed) {
       break;
     }
     case EventType::NodeAdd:
-      state_.add_node(e.target, now);
+      watch_idle(state_.add_node(e.target, now), now);
       metrics_.on_node_added();
       cluster_changed = true;
       break;
     case EventType::SchedulingCycle:
       pending_cycles_.erase(now);  // the scheduling pass after this batch does the work
       break;
-    case EventType::NodeIdleCheck:
+    case EventType::NodeIdleCheck: {
+      // The node generation changes on every bind and release, so an unchanged generation
+      // means the node stayed empty for the whole idle period.
+      --idle_checks_queued_;
+      const Node& node = state_.node(e.target);
+      if (node.alive && node.pods.empty() && node.generation == e.generation &&
+          state_.alive_node_count() > input_.cluster.autoscaler.min_nodes) {
+        state_.remove_node(e.target, now);
+        metrics_.on_node_removed();
+      }
+      break;
+    }
     case EventType::AutoscalerTick:
-      break;  // autoscaler events (later milestone)
+      tick_pending_ = false;
+      if (autoscale(now)) cluster_changed = true;
+      break;
   }
+}
+
+void Simulator::watch_idle(NodeId node, SimTime now) {
+  if (!input_.cluster.autoscaler.enabled || !state_.node(node).pods.empty()) return;
+  events_.push(now + input_.cluster.autoscaler.idle_ms, EventType::NodeIdleCheck, node, state_.node(node).generation);
+  ++idle_checks_queued_;
+}
+
+bool Simulator::autoscale(SimTime now) {
+  const AutoscalerConfig& cfg = input_.cluster.autoscaler;
+  const std::uint32_t alive = state_.alive_node_count();
+  const std::uint32_t cap = cfg.max_nodes > alive ? cfg.max_nodes - alive : 0;
+  std::vector<Resources> pending;
+  for (PodId p : queue_.unschedulable()) pending.push_back(state_.pod(p).requests);
+  const ScaleUpPlan plan = plan_scale_up(state_.types(), pending, strategy_.autoscaler, strategy_.dp, cap);
+  if (plan.dp_fallback) metrics_.on_dp_fallback();
+  bool added = false;
+  for (std::uint32_t t = 0; t < plan.add_per_type.size(); ++t) {
+    for (std::uint32_t k = 0; k < plan.add_per_type[t]; ++k) {
+      watch_idle(state_.add_node(t, now), now);  // no provisioning delay
+      metrics_.on_node_added();
+      added = true;
+    }
+  }
+  return added;
 }
 
 void Simulator::scheduling_pass(SimTime now) {
@@ -147,6 +191,12 @@ void Simulator::scheduling_pass(SimTime now) {
   // Preempted pods went back to the active queue; give them a pass at this same instant so
   // they are not stranded when no later event exists.
   if (requeued) schedule_cycle_at(now);
+  // Pods still do not fit: ask the autoscaler. Ticks are armed only by a pass that ran and
+  // a tick that adds nothing does not re-arm itself, so an impossible pod cannot loop forever.
+  if (input_.cluster.autoscaler.enabled && queue_.unschedulable_count() > 0 && !tick_pending_) {
+    tick_pending_ = true;
+    events_.push(now + input_.cluster.autoscaler.tick_ms, EventType::AutoscalerTick, 0);
+  }
 }
 
 void Simulator::schedule_cycle_at(SimTime when) {

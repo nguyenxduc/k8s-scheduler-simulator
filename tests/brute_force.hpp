@@ -4,6 +4,7 @@
 // DP implementations exact.
 
 #include "ksim/cluster_state.hpp"
+#include "ksim/config.hpp"
 #include "ksim/preemption.hpp"
 
 #include <cstdint>
@@ -66,6 +67,27 @@ inline std::uint32_t brute_force_bin_count(std::span<const Resources> items, Res
   std::vector<Resources> bins;
   detail::assign_items(items, bin, 0, bins, best);
   return best;
+}
+
+// Cheapest node mix (0..8 of each type) covering `demand`, in the same rounded units as
+// min_cover_cost_dp: demand rounded up, capacity rounded down. -1 if nothing covers it.
+inline std::int64_t brute_force_min_cover_cost(std::span<const NodeType> types, Resources demand, const DpConfig& dp) {
+  const std::int64_t need_c = (demand.cpu_m + dp.autoscale_cpu_unit_m - 1) / dp.autoscale_cpu_unit_m;
+  const std::int64_t need_m = (demand.mem_mib + dp.autoscale_mem_unit_mib - 1) / dp.autoscale_mem_unit_mib;
+  std::vector<std::int64_t> k(types.size(), 0);
+  std::int64_t best = -1;
+  while (true) {
+    std::int64_t c = 0, m = 0, cost = 0;
+    for (std::size_t t = 0; t < types.size(); ++t) {
+      c += k[t] * (types[t].allocatable.cpu_m / dp.autoscale_cpu_unit_m);
+      m += k[t] * (types[t].allocatable.mem_mib / dp.autoscale_mem_unit_mib);
+      cost += k[t] * types[t].hourly_cost_cents;
+    }
+    if (c >= need_c && m >= need_m && (best < 0 || cost < best)) best = cost;
+    std::size_t t = 0;  // odometer increment over 0..8 per type
+    while (t < k.size() && ++k[t] > 8) k[t++] = 0;
+    if (t == k.size()) return best;
+  }
 }
 
 }  // namespace ksim::brute
