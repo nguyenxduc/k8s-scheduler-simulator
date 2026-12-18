@@ -3,9 +3,12 @@
 #include "ksim/plugins.hpp"
 #include "ksim/preemption.hpp"
 
+#include "ksim/packing.hpp"
+
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
+#include <numeric>
+#include <tuple>
 
 namespace ksim {
 
@@ -20,10 +23,27 @@ ScheduleResult Scheduler::schedule_one(PodId pod, SimTime now) {
 }
 
 std::vector<ScheduleResult> Scheduler::schedule_batch(std::span<const PodId> pods, SimTime now) {
-  if (config_.placement == "ffd-batch") throw std::logic_error("ffd-batch: not implemented");
-  std::vector<ScheduleResult> results;
-  results.reserve(pods.size());
-  for (PodId p : pods) results.push_back(schedule_one(p, now));
+  std::vector<std::size_t> order(pods.size());
+  std::iota(order.begin(), order.end(), std::size_t{0});
+  if (config_.placement == "ffd-batch") {
+    // First-fit decreasing over the whole batch: big pods first leave fewer unusable holes.
+    // Priority still comes first, so a big low-priority pod never jumps a high-priority one.
+    Resources reference;
+    for (const NodeType& t : state_.types()) {
+      reference.cpu_m = std::max(reference.cpu_m, t.allocatable.cpu_m);
+      reference.mem_mib = std::max(reference.mem_mib, t.allocatable.mem_mib);
+    }
+    auto share = [&](const Pod& p) {
+      return reference.cpu_m > 0 ? dominant_share_permille(p.requests, reference) : std::int64_t{0};
+    };
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      const Pod& pa = state_.pod(pods[a]);
+      const Pod& pb = state_.pod(pods[b]);
+      return std::tuple(-pa.priority, -share(pa), pods[a]) < std::tuple(-pb.priority, -share(pb), pods[b]);
+    });
+  }
+  std::vector<ScheduleResult> results(pods.size());
+  for (std::size_t i : order) results[i] = schedule_one(pods[i], now);
   return results;
 }
 
@@ -54,9 +74,10 @@ ScheduleResult Scheduler::decide(PodId pod_id, SimTime now) {
 }
 
 std::optional<NodeId> Scheduler::select_node(const Pod& pod) const {
-  if (config_.placement == "first-fit") return select_first_fit(pod);
+  // ffd-batch orders the batch in schedule_batch, then places each pod first-fit.
+  if (config_.placement == "first-fit" || config_.placement == "ffd-batch") return select_first_fit(pod);
   if (config_.placement == "best-fit") return select_best_fit(pod);
-  return select_scored(pod);  // kube-default (ffd-batch places each pod first-fit; see schedule_batch)
+  return select_scored(pod);  // kube-default
 }
 
 std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {

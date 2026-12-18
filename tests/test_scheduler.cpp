@@ -126,6 +126,26 @@ TEST_F(SchedulerTest, PreemptionNoneLeavesPending) {
   EXPECT_TRUE(r.preempted.empty());
 }
 
+TEST_F(SchedulerTest, FfdBatchPlacesLargestFirst) {
+  config.placement = "ffd-batch";
+  config.preemption = "none";
+  init(1);
+  std::vector<PodId> batch = {pod({1000, 1024}), pod({3500, 1024})};
+  std::vector<ScheduleResult> r = scheduler().schedule_batch(batch, 0);
+  EXPECT_EQ(r[0].node, std::nullopt);  // small one no longer fits
+  EXPECT_EQ(r[1].node, NodeId{0});
+}
+
+TEST_F(SchedulerTest, FirstFitBatchPlacesInOrder) {
+  config.placement = "first-fit";
+  config.preemption = "none";
+  init(1);
+  std::vector<PodId> batch = {pod({1000, 1024}), pod({3500, 1024})};
+  std::vector<ScheduleResult> r = scheduler().schedule_batch(batch, 0);
+  EXPECT_EQ(r[0].node, NodeId{0});
+  EXPECT_EQ(r[1].node, std::nullopt);
+}
+
 TEST_F(SchedulerTest, ObserverSeesEachDecision) {
   init(1);
   Scheduler& s = scheduler();

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace ksim::brute {
@@ -34,6 +35,36 @@ inline std::optional<std::int64_t> brute_force_min_victim_cost(const ClusterStat
     }
     if (fits_in(preemptor.requests, freed) && (!best || cost < *best)) best = cost;
   }
+  return best;
+}
+
+namespace detail {
+inline void assign_items(std::span<const Resources> items, Resources bin, std::size_t i, std::vector<Resources>& bins,
+                         std::uint32_t& best) {
+  if (bins.size() >= best) return;  // cannot improve
+  if (i == items.size()) {
+    best = static_cast<std::uint32_t>(bins.size());
+    return;
+  }
+  // Index, not reference: the recursion push_backs into `bins` and may reallocate it.
+  for (std::size_t k = 0; k < bins.size(); ++k) {
+    if (fits_in(bins[k] + items[i], bin)) {
+      bins[k] += items[i];
+      assign_items(items, bin, i + 1, bins, best);
+      bins[k] -= items[i];
+    }
+  }
+  bins.push_back(items[i]);
+  assign_items(items, bin, i + 1, bins, best);
+  bins.pop_back();
+}
+}  // namespace detail
+
+// Fewest identical bins holding all items, by trying every assignment.
+inline std::uint32_t brute_force_bin_count(std::span<const Resources> items, Resources bin) {
+  std::uint32_t best = static_cast<std::uint32_t>(items.size());
+  std::vector<Resources> bins;
+  detail::assign_items(items, bin, 0, bins, best);
   return best;
 }
 
