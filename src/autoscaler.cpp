@@ -97,6 +97,19 @@ std::int64_t min_cover_cost_dp(std::span<const NodeType> types, Resources demand
   return cost[at(need_c, need_m)];
 }
 
+bool type_can_host(const NodeType& type, const Pod& pod) {
+  const bool selector_ok = std::all_of(pod.node_selector.begin(), pod.node_selector.end(), [&](const auto& kv) {
+    if (kv.first == "zone" && std::find(type.zones.begin(), type.zones.end(), kv.second) != type.zones.end()) {
+      return true;
+    }
+    auto it = type.labels.find(kv.first);
+    return it != type.labels.end() && it->second == kv.second;
+  });
+  return selector_ok && std::all_of(type.taints.begin(), type.taints.end(), [&](const KeyValue& taint) {
+           return std::find(pod.tolerations.begin(), pod.tolerations.end(), taint) != pod.tolerations.end();
+         });
+}
+
 ScaleUpPlan plan_scale_up(std::span<const NodeType> types, std::span<const Resources> pending,
                           std::string_view strategy, const DpConfig& dp, std::uint32_t max_new_nodes) {
   ScaleUpPlan plan;

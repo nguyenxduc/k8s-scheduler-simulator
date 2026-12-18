@@ -17,10 +17,14 @@ struct ScaleUpPlan {
   bool dp_fallback = false;  // dp-cover table was too large; greedy was used
 };
 
+// True if a new node of `type` could ever run `pod`: the type's labels (plus any of its
+// zones) satisfy the node_selector and every taint is tolerated. Resources are not checked.
+bool type_can_host(const NodeType& type, const Pod& pod);
+
 // Which nodes to buy so the pending pods can run. `pending` holds the requests of
 // unschedulable pods; pods that fit no type even on an empty node are ignored. At most
-// `max_new_nodes` nodes are added. Resources only: selectors and taints are not considered
-// (a documented simplification).
+// `max_new_nodes` nodes are added. Resources only: the caller passes only types the pods
+// can land on (see type_can_host).
 //
 // Both strategies first size the fleet against the *total* demand, then check it by packing
 // the pods first-fit decreasing onto the planned nodes: a total that fits says nothing about

@@ -31,10 +31,20 @@ class SchedulingQueue {
   void mark_unschedulable(PodId pod);
   // Moves every unschedulable pod to backoff, ready at now + backoff(attempts).
   void on_cluster_change(SimTime now);
+  // Moves every waiting pod (unschedulable or in backoff) to active, skipping backoff. Used
+  // after a scale-up: the new nodes were bought for these pods, and an empty node that outlives
+  // no backoff would be removed as idle before they retry.
+  void activate_waiting();
 
   std::optional<SimTime> next_backoff_ready() const;
   std::size_t unschedulable_count() const { return unschedulable_.size(); }
   std::vector<PodId> unschedulable() const { return {unschedulable_.begin(), unschedulable_.end()}; }
+  // Pods that have failed at least once: unschedulable plus those in backoff after a change.
+  std::vector<PodId> waiting() const {
+    std::vector<PodId> out(unschedulable_.begin(), unschedulable_.end());
+    for (const auto& entry : backoff_) out.push_back(entry.second);
+    return out;
+  }
   std::size_t pending_count() const { return active_.size() + backoff_.size() + unschedulable_.size(); }
 
  private:

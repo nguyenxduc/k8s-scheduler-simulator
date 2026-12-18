@@ -202,6 +202,49 @@ TEST(SimulatorAutoscaleTest, IdleChecksDoNotExtendRun) {
   EXPECT_EQ(s.sim_end_ms, 1000);
 }
 
+// Review C1: a pod whose node_selector no node type satisfies used to buy nodes on every tick.
+TEST(SimulatorAutoscaleTest, UnhelpablePodDoesNotScale) {
+  Pod p = pod(0, 1000, {100, 100});
+  p.node_selector = {{"disk", "ssd"}};
+  SimInput in{autoscaled(1, 0, 10), {p}, {}};
+  Summary s = run(in);  // must terminate
+  EXPECT_EQ(s.nodes_added, 0u);
+  EXPECT_EQ(s.pods_unschedulable, 1u);
+}
+
+// Review I1: pods finishing elsewhere move a waiting pod into backoff; the autoscaler must
+// still see it, or scale-up waits until the churn stops.
+TEST(SimulatorAutoscaleTest, ScalesUpDuringChurn) {
+  SimInput in{autoscaled(1, 0, 10), {pod(0, 60000, {3000, 1000}), pod(10, 1000, {4000, 8192})}, {}};
+  for (SimTime t = 20; t < 20000; t += 100) in.pods.push_back(pod(t, 100, {10, 10}));
+  Summary s = run(in);
+  EXPECT_EQ(s.pods_unschedulable, 0u);
+  // Only the big pod waits; its wait is the whole sum.
+  EXPECT_LT(s.pending_ms_mean * static_cast<double>(s.pods_total), 5000.0);
+}
+
+// A bought node must be used before its idle check: if the pod waited out a backoff longer
+// than idle_ms, the node was removed first and the autoscaler bought another, forever.
+TEST(SimulatorAutoscaleTest, NewNodeUsedBeforeIdleRemoval) {
+  StrategyConfig st;
+  st.backoff.initial_ms = 8000;
+  st.backoff.max_ms = 8000;
+  SimInput in{autoscaled(1, 0, 10), {pod(0, 60000, {3000, 1000}), pod(10, 1000, {4000, 8192})}, {}};
+  Summary s = run(in, st);  // must terminate
+  EXPECT_EQ(s.nodes_added, 1u);
+  EXPECT_EQ(s.pods_unschedulable, 0u);
+}
+
+// Review I2: a node that cannot hold the pod even when empty is not a preemption candidate.
+TEST(SimulatorTest, DpPreemptionSkipsNodesTooSmall) {
+  StrategyConfig st;
+  st.preemption = "dp-knapsack";
+  SimInput in{cluster(1), {pod(0, 1000, {100, 100}), pod(1, 10, {100'000'000, 100'000'000}, 5)}, {}};
+  Summary s = run(in, st);
+  EXPECT_EQ(s.pods_unschedulable, 1u);
+  EXPECT_EQ(s.dp_fallbacks, 0u);
+}
+
 // A trace that never rebased its clock (epoch milliseconds) would otherwise allocate one
 // timeline row per interval since 1970.
 TEST(SimulatorTest, TimelineRowCapRejected) {

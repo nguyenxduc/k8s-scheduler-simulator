@@ -71,7 +71,7 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 
 - Pod anti-affinity is one-directional: a new pod's terms are checked, but the terms of pods already running are not.
 - Preemption is immediate: victims vanish and the preemptor binds in the same instant, with no graceful termination period.
-- The autoscaler adds nodes with no provisioning delay and considers resources only, not node selectors or taints.
+- The autoscaler adds nodes with no provisioning delay. It buys a node type for a pod only if the type's labels, zones and taints allow that pod, but it ignores anti-affinity. Pods waiting for new nodes retry at once when nodes are added, skipping their backoff.
 - A preempted or evicted pod restarts from scratch with its full duration.
 - Victim cost is Σ(priority + 1), not kube-scheduler's ordered list of tie-breakers.
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.

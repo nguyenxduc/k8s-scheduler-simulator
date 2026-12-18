@@ -1,9 +1,11 @@
 #include "ksim/simulator.hpp"
 
 #include "ksim/autoscaler.hpp"
+#include "ksim/plugins.hpp"
 #include "ksim/thread_pool.hpp"
 
 #include <chrono>
+#include <map>
 #include <stdexcept>
 
 namespace ksim {
@@ -133,7 +135,7 @@ void Simulator::apply(const Event& e, SimTime now, bool& cluster_changed) {
     }
     case EventType::AutoscalerTick:
       tick_pending_ = false;
-      if (autoscale(now)) cluster_changed = true;
+      if (autoscale(now)) queue_.activate_waiting();  // retried in this instant's pass
       break;
   }
 }
@@ -147,17 +149,37 @@ void Simulator::watch_idle(NodeId node, SimTime now) {
 bool Simulator::autoscale(SimTime now) {
   const AutoscalerConfig& cfg = input_.cluster.autoscaler;
   const std::uint32_t alive = state_.alive_node_count();
-  const std::uint32_t cap = cfg.max_nodes > alive ? cfg.max_nodes - alive : 0;
-  std::vector<Resources> pending;
-  for (PodId p : queue_.unschedulable()) pending.push_back(state_.pod(p).requests);
-  const ScaleUpPlan plan = plan_scale_up(state_.types(), pending, strategy_.autoscaler, strategy_.dp, cap);
-  if (plan.dp_fallback) metrics_.on_dp_fallback();
+  std::uint32_t cap = cfg.max_nodes > alive ? cfg.max_nodes - alive : 0;
+  const auto& types = state_.types();
+  // Group waiting pods by the node types they could land on and plan each group over only
+  // those types, so a pod no type can host (selector, taint) buys nothing.
+  std::map<std::vector<std::uint32_t>, std::vector<Resources>> groups;
+  for (PodId p : queue_.waiting()) {
+    const Pod& pod = state_.pod(p);
+    // A pod in backoff may already fit where churn freed room; do not buy for it.
+    // shortcut: scans every node per waiting pod; fine at autoscaler fleet sizes (hundreds).
+    bool fits_now = false;
+    for (NodeId n = 0; n < state_.node_count() && !fits_now; ++n) fits_now = passes_all_filters(state_, pod, n);
+    if (fits_now) continue;
+    std::vector<std::uint32_t> hosts;
+    for (std::uint32_t t = 0; t < types.size(); ++t) {
+      if (type_can_host(types[t], pod)) hosts.push_back(t);
+    }
+    if (!hosts.empty()) groups[hosts].push_back(pod.requests);
+  }
   bool added = false;
-  for (std::uint32_t t = 0; t < plan.add_per_type.size(); ++t) {
-    for (std::uint32_t k = 0; k < plan.add_per_type[t]; ++k) {
-      watch_idle(state_.add_node(t, now), now);  // no provisioning delay
-      metrics_.on_node_added();
-      added = true;
+  for (const auto& [hosts, pending] : groups) {
+    std::vector<NodeType> subset;
+    for (std::uint32_t t : hosts) subset.push_back(types[t]);
+    const ScaleUpPlan plan = plan_scale_up(subset, pending, strategy_.autoscaler, strategy_.dp, cap);
+    if (plan.dp_fallback) metrics_.on_dp_fallback();
+    for (std::uint32_t i = 0; i < plan.add_per_type.size(); ++i) {
+      for (std::uint32_t k = 0; k < plan.add_per_type[i]; ++k) {
+        watch_idle(state_.add_node(hosts[i], now), now);  // no provisioning delay
+        metrics_.on_node_added();
+        added = true;
+        --cap;
+      }
     }
   }
   return added;

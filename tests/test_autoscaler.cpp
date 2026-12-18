@@ -113,3 +113,18 @@ TEST(AutoscalerTest, NegativeDemandCoversNothing) {
   EXPECT_FALSE(too_large);
   EXPECT_EQ(counts, (std::vector<std::uint32_t>{0, 0}));
 }
+
+// A node type the pod can never land on (selector unmet, taint not tolerated) must not be bought for it.
+TEST(AutoscalerTest, TypeCanHostChecksSelectorZonesAndTaints) {
+  NodeType t;
+  t.labels = {{"disk", "ssd"}};
+  t.zones = {"a", "b"};
+  t.taints = {KeyValue{"spot", "true"}};
+  Pod p;
+  p.node_selector = {{"disk", "ssd"}, {"zone", "b"}};
+  EXPECT_FALSE(type_can_host(t, p));  // taint not tolerated
+  p.tolerations = {KeyValue{"spot", "true"}};
+  EXPECT_TRUE(type_can_host(t, p));
+  p.node_selector["zone"] = "c";
+  EXPECT_FALSE(type_can_host(t, p));  // no such zone
+}

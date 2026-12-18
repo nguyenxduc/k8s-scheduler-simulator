@@ -35,6 +35,13 @@ void SchedulingQueue::on_cluster_change(SimTime now) {
   unschedulable_.clear();
 }
 
+void SchedulingQueue::activate_waiting() {
+  active_.insert(active_.end(), unschedulable_.begin(), unschedulable_.end());
+  for (const auto& entry : backoff_) active_.push_back(entry.second);
+  unschedulable_.clear();
+  backoff_.clear();
+}
+
 std::optional<SimTime> SchedulingQueue::next_backoff_ready() const {
   if (backoff_.empty()) return std::nullopt;
   return backoff_.begin()->first;
