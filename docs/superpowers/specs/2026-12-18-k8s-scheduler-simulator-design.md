@@ -65,7 +65,7 @@ Two dimensions: CPU in millicores (`int64`) and memory in MiB (`int64`). Integer
 `id`, `requests {cpu, mem}`, `priority` (int), `arrival_time`, `duration`, `labels`, `node_selector`, `tolerations`, `anti_affinity` (required only; label selector + topology key `hostname` or `zone`).
 
 ### Events
-`PodArrival`, `PodFinish`, `NodeFail`, `NodeAdd`, `AutoscalerTick`, `SchedulingCycle`.
+`PodArrival`, `PodFinish`, `NodeFail`, `NodeAdd`, `AutoscalerTick`, `SchedulingCycle` (backoff expiry), `NodeIdleCheck` (scale-down).
 Event queue: binary min-heap ordered by `(time, sequence_number)`; the sequence number breaks ties so ordering is deterministic. Simulated time is an integer (milliseconds).
 
 A `PodFinish` for a pod that was preempted or lost to a node failure is cancelled (lazy deletion: the event carries the pod's run generation and is ignored if stale).
@@ -107,7 +107,7 @@ The segment tree prunes on per-dimension maxima, so a range can pass pruning and
 | `first-fit` | first node that passes filter |
 | `best-fit` | node with least leftover (normalized dominant resource) |
 | `ffd-batch` | **first-fit decreasing** over the batch of pods pending in one cycle |
-| `optimal-oracle` | **bitmask DP over subsets**: minimum number of nodes to pack a batch, O(2ⁿ·n), n ≤ 20. Offline baseline only, to measure how far the heuristics are from optimal |
+| `optimal-oracle` | **bitmask DP over subsets**: precompute which subsets fit one node, then minimum cover by enumerating submasks, O(3ⁿ), n ≤ 16. (The O(2ⁿ·n) "last-bin load" DP is only exact for one resource dimension, not CPU + memory.) Offline baseline only, run in tests and benchmarks, to measure how far the heuristics are from optimal |
 
 ### 7.3 Preemption (victim selection on one candidate node)
 
