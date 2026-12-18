@@ -21,8 +21,8 @@ ksim compare --cluster examples/cluster.json --trace examples/sample-trace.csv -
 
 ```
 strategy          scheduled  unschedulable  preemptions  pending_p99_ms  cpu_util  mem_util  nodes_peak  cost_usd  decision_p99_us  dp_fallbacks
-kube-default           2000              0            4               0     0.530     0.265          26      2.86                0             0
-dp                     2000              0            9            1867     0.556     0.278          27      2.74                2             0
+kube-default           2000              0            2               0     0.525     0.263          26      2.87                1             0
+dp                     2000              0            6               0     0.522     0.261          29      2.92                3             0
 first-fit              2000              0            0               0     0.564     0.282          25      2.67                0             0
 ffd-batch              2000              0            0               0     0.564     0.282          25      2.67                0             0
 ```
@@ -37,10 +37,10 @@ ksim compare --cluster examples/cluster.json --trace examples/real-sample.csv --
 
 ```
 strategy          scheduled  unschedulable  preemptions  pending_p99_ms  cpu_util  mem_util  nodes_peak  cost_usd  decision_p99_us  dp_fallbacks
-kube-default          20000              0            0       135693000     0.685     0.255         200  14204.32               11             0
-dp                    20000              0            0       145464000     0.689     0.257         200  14130.10               30             2
-first-fit             20000              0            0       121742000     0.870     0.324         200  11188.12               11             0
-ffd-batch             20000              0            0       204054000     0.808     0.301         200  12055.54                9             0
+kube-default          20000              0            0       145705000     0.698     0.260         200  13947.57               11             0
+dp                    20000              0            0       144994000     0.699     0.260         200  13930.20               28             3
+first-fit             20000              0            0       122388000     0.870     0.324         200  11192.90               10             0
+ffd-batch             20000              0            0       203947000     0.812     0.303         200  11997.78                9             0
 ```
 
 Charts (`docs/img/`) come from `ksim run --out results/<strategy-name>` for kube-default, first-fit and ffd-batch on this trace, then `python3 tools/plot.py results/kube-default results/first-fit results/ffd-batch --out docs/img/`.
@@ -130,7 +130,7 @@ Rounded or computed from the raw numbers above:
 | default-grid DP 1,012.8 vs greedy 999.8 at 110 victims | `BM_Preempt/dp/110` 1.01281k vs `greedy/110` 0.999812k |
 | fine-grid DP 10.1% cheaper at 110 victims (898.4, 59 ms) | (999.812 − 898.375) / 999.812; `dp_fine/110` 59018572 ns |
 | FFD 7.03 bins in 0.47 µs; optimal 6.70 in 38 ms; FFD 4.9% more bins | `BM_Packing/*/16`: 473 ns, 38150108 ns; 7.03 / 6.7 |
-| `dp` strategy 0.5% cheaper on the real trace | (14204.32 − 14130.10) / 14204.32 |
-| first-fit 21% cheaper than kube-default on the real trace | (14204.32 − 11188.12) / 14204.32 |
+| `dp` strategy 0.1% cheaper on the real trace | (13947.57 − 13930.20) / 13947.57 |
+| first-fit 20% cheaper than kube-default on the real trace | (13947.57 − 11192.90) / 13947.57 |
 | parallel score 4.1× at 8 threads | 240 µs / 58.8 µs (`BM_ScheduleOne`) |
 | scale run 960 s, p99 2.7 ms | `run wall=959.68s`, `decision_us_p99: 2686` |

@@ -50,13 +50,13 @@ The engine (`ksim_core`) does no I/O. Only the config/trace readers and the CLI 
 | **2-D 0/1 knapsack DP** (min-cost cover of missing CPU and memory) | The cheapest set of victims, where cost = Σ(priority + 1) | O(k · CPU units · memory units) | 8 victims: 7.5% cheaper than greedy (267.9 vs 289.7) but 50 µs vs 126 ns. 110 victims: the default 100m / 256 MiB grid loses to greedy (1,012.8 vs 999.8) because rounding wastes capacity; a 10m / 64 MiB grid is 10.1% cheaper than greedy (898.4) at 59 ms |
 | **First-fit decreasing** bin packing | Place a batch largest-first (`ffd-batch`), verify autoscaler plans | O(n · bins) | 16 items: 7.03 bins in 0.47 µs |
 | **Bitmask DP over subsets** (exact, O(3ⁿ), n ≤ 16) | Optimal bin count, as a baseline that shows how far FFD is from optimal | O(3ⁿ) | 16 items: 6.70 bins in 38 ms; FFD uses 4.9% more bins |
-| **Unbounded 2-D knapsack** (`dp-cover` autoscaler) vs **cheapest-per-unit greedy** | Which node types to buy for the pending pods | O(types · CPU units · memory units) | Alibaba trace: the `dp` strategy (DP preemption + DP autoscaler) costs $14,130 vs $14,204 for kube-default (0.5% less) |
+| **Unbounded 2-D knapsack** (`dp-cover` autoscaler) vs **cheapest-per-unit greedy** | Which node types to buy for the pending pods | O(types · CPU units · memory units) | Alibaba trace: the `dp` strategy (DP preemption + DP autoscaler) costs $13,930 vs $13,948 for kube-default (0.1% less); on the synthetic trace it costs more ($2.92 vs $2.87) |
 | **Parallel filter/score** with a deterministic id-order reduce | Score 10,000 nodes per decision within the latency budget | O(n / threads) + O(n) reduce | 240 µs at 1 thread → 58.8 µs at 8 threads (4.1×), identical results |
 | **Log-bucket histogram** (16 sub-buckets per power of two) | p50/p99 latency in fixed memory | O(1) record, 1,024 buckets | exact below 16, otherwise about 3% relative error (bucket midpoint) |
 
 **Which placement wins depends on the workload.** On the Alibaba trace with autoscaling,
-packing nodes (`first-fit`) costs **$11,188 vs $14,204** for kube-default's spreading
-(21% less) at 87% vs 69% average CPU allocation. Spreading leaves a little free space on
+packing nodes (`first-fit`) costs **$11,193 vs $13,948** for kube-default's spreading
+(20% less) at 87% vs 70% average CPU allocation. Spreading leaves a little free space on
 every node, so large pods find no room and the autoscaler buys more nodes.
 
 ![CPU allocated over time](docs/img/utilization.png)
