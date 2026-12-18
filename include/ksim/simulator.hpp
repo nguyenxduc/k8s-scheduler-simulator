@@ -51,6 +51,7 @@ class Simulator {
   SimOptions options_;
   ClusterState state_;
   std::unique_ptr<NodeSearch> search_;
+  std::unique_ptr<ThreadPool> pool_;  // declared before scheduler_, which borrows it
   std::unique_ptr<Scheduler> scheduler_;
   SchedulingQueue queue_;
   Metrics metrics_;

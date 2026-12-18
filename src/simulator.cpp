@@ -1,4 +1,5 @@
 #include "ksim/simulator.hpp"
+#include "ksim/thread_pool.hpp"
 
 #include <chrono>
 #include <stdexcept>
@@ -21,7 +22,8 @@ Simulator::Simulator(SimInput input, StrategyConfig strategy, SimOptions options
       queue_(state_, strategy_.backoff) {
   search_ = make_node_search(strategy_.search, state_);
   state_.set_node_listener([this](NodeId n) { search_->update(n); });
-  scheduler_ = std::make_unique<Scheduler>(state_, strategy_, *search_);
+  if (strategy_.threads > 1) pool_ = std::make_unique<ThreadPool>(strategy_.threads);
+  scheduler_ = std::make_unique<Scheduler>(state_, strategy_, *search_, pool_.get());
   scheduler_->set_decision_observer([this](std::chrono::nanoseconds d) { metrics_.on_decision(d); });
 }
 

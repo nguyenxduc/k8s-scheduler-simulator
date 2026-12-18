@@ -4,6 +4,7 @@
 #include "ksim/preemption.hpp"
 
 #include "ksim/packing.hpp"
+#include "ksim/thread_pool.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -87,21 +88,50 @@ std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {
   if (config_.sample_percent < 100) {
     limit = std::max<std::size_t>(100, state_.alive_node_count() * static_cast<std::size_t>(config_.sample_percent) / 100);
   }
-  std::vector<NodeId> feasible;
-  search_.for_each_fit(pod.requests, [&](NodeId n) {
-    if (passes_all_filters(state_, pod, n)) feasible.push_back(n);
-    return feasible.size() < limit;
-  });
-
   std::optional<NodeId> best;
   std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
-  for (NodeId n : feasible) {  // ascending id: strict '>' keeps the lowest id on ties
-    const std::int64_t score = weighted_score(state_, pod, n, config_.score_weights);
-    if (score > best_score) {
+  auto consider = [&](NodeId n, std::int64_t score) {
+    if (score > best_score) {  // ascending id: strict '>' keeps the lowest id on ties
       best_score = score;
       best = n;
     }
+  };
+
+  constexpr std::size_t kParallelThreshold = 64;  // below this, thread hand-off costs more than it saves
+  if (pool_ != nullptr && pool_->size() > 1) {
+    std::vector<NodeId> candidates;  // resource-feasible, ascending id
+    search_.for_each_fit(pod.requests, [&](NodeId n) {
+      candidates.push_back(n);
+      return true;
+    });
+    if (candidates.size() >= kParallelThreshold) {
+      // Filter and score in parallel into per-index slots, then reduce sequentially in id
+      // order. Applying the sampling limit during the reduce gives exactly the sequential
+      // answer, whatever the thread count.
+      std::vector<std::uint8_t> pass(candidates.size());
+      std::vector<std::int64_t> score(candidates.size());
+      pool_->parallel_for(candidates.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+          pass[i] = passes_all_filters(state_, pod, candidates[i]) ? 1 : 0;
+          if (pass[i]) score[i] = weighted_score(state_, pod, candidates[i], config_.score_weights);
+        }
+      });
+      std::size_t taken = 0;
+      for (std::size_t i = 0; i < candidates.size() && taken < limit; ++i) {
+        if (!pass[i]) continue;
+        ++taken;
+        consider(candidates[i], score[i]);
+      }
+      return best;
+    }
   }
+
+  std::size_t taken = 0;
+  search_.for_each_fit(pod.requests, [&](NodeId n) {
+    if (!passes_all_filters(state_, pod, n)) return true;
+    consider(n, weighted_score(state_, pod, n, config_.score_weights));
+    return ++taken < limit;
+  });
   return best;
 }
 

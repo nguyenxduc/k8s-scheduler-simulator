@@ -127,6 +127,23 @@ TEST(SimulatorTest, TimelineSampled) {
   EXPECT_EQ(rows[1].running_pods, 1u);
 }
 
+TEST(SimulatorTest, DeterministicAcrossThreadCounts) {
+  GeneratorConfig g;
+  g.pods = 5000;
+  g.rate_per_s = 200;
+  g.mean_duration_ms = 20000;
+  g.anti_affinity_percent = 10;
+  SimInput in{cluster(500), generate_trace(g), {}};
+  for (std::int64_t sample : {100, 30}) {
+    StrategyConfig one;
+    one.sample_percent = sample;
+    StrategyConfig eight = one;
+    eight.threads = 8;
+    EXPECT_EQ(summary_to_json_without_wall(run(in, one)), summary_to_json_without_wall(run(in, eight)))
+        << "sample_percent " << sample;
+  }
+}
+
 TEST(SimulatorTest, DeterministicAcrossRuns) {
   GeneratorConfig g;
   g.pods = 2000;
