@@ -33,6 +33,7 @@ add_library(ksim_core STATIC
   src/node_search.cpp
   src/config.cpp
   src/trace.cpp
+  src/generator.cpp
 )
 target_include_directories(ksim_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ksim_core PUBLIC nlohmann_json::nlohmann_json)

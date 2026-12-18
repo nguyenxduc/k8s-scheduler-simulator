@@ -8,6 +8,7 @@ add_executable(ksim_tests
   test_node_search.cpp
   test_config.cpp
   test_trace.cpp
+  test_generator.cpp
 )
 target_link_libraries(ksim_tests PRIVATE ksim_core GTest::gtest_main)
 target_compile_definitions(ksim_tests PRIVATE KSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
