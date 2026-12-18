@@ -1,0 +1,189 @@
+#include "ksim/trace.hpp"
+
+#include <charconv>
+#include <fstream>
+#include <istream>
+#include <ostream>
+
+namespace ksim {
+
+namespace {
+
+constexpr std::string_view kTraceHeader =
+    "arrival_ms,duration_ms,cpu_m,mem_mib,priority,labels,node_selector,tolerations,anti_affinity";
+constexpr std::string_view kNodeEventsHeader = "time_ms,action,target";
+constexpr std::int64_t kMaxPriority = 1'000'000;
+
+// Reads lines, strips a trailing '\r', and prefixes errors with "<source>:<line>: ".
+class LineReader {
+ public:
+  LineReader(std::istream& in, std::string_view source) : in_(in), source_(source) {}
+
+  bool next(std::string& line) {
+    if (!std::getline(in_, line)) return false;
+    ++line_no_;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+  }
+
+  [[noreturn]] void fail(const std::string& reason) const {
+    throw InputError(source_ + ":" + std::to_string(line_no_) + ": " + reason);
+  }
+
+  std::string where() const { return source_ + ":" + std::to_string(line_no_) + ": "; }
+
+ private:
+  std::istream& in_;
+  std::string source_;
+  std::size_t line_no_ = 0;
+};
+
+std::vector<std::string_view> split(std::string_view text, char sep) {
+  std::vector<std::string_view> parts;
+  std::size_t start = 0;
+  while (true) {
+    const auto pos = text.find(sep, start);
+    parts.push_back(text.substr(start, pos - start));
+    if (pos == std::string_view::npos) return parts;
+    start = pos + 1;
+  }
+}
+
+std::int64_t parse_int(std::string_view field, const char* name, const LineReader& reader) {
+  std::int64_t value = 0;
+  const auto [ptr, ec] = std::from_chars(field.data(), field.data() + field.size(), value);
+  if (ec != std::errc{} || ptr != field.data() + field.size() || field.empty()) {
+    reader.fail(std::string("field '") + name + "' is not an integer: '" + std::string(field) + "'");
+  }
+  return value;
+}
+
+std::vector<KeyValue> parse_pairs(std::string_view field, const LineReader& reader) {
+  std::vector<KeyValue> pairs;
+  if (field.empty()) return pairs;
+  for (std::string_view part : split(field, ';')) pairs.push_back(parse_key_value(part, reader.where()));
+  return pairs;
+}
+
+Labels to_labels(const std::vector<KeyValue>& pairs) {
+  Labels labels;
+  for (const auto& kv : pairs) labels[kv.key] = kv.value;
+  return labels;
+}
+
+void write_pairs(std::ostream& out, const auto& pairs) {
+  bool first = true;
+  for (const auto& kv : pairs) {
+    if (!first) out << ';';
+    first = false;
+    if constexpr (requires { kv.key; }) {
+      out << kv.key << '=' << kv.value;
+    } else {
+      out << kv.first << '=' << kv.second;
+    }
+  }
+}
+
+std::ifstream open(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw InputError(path.string() + ":0: cannot open file");
+  return in;
+}
+
+}  // namespace
+
+std::vector<Pod> read_trace_csv(std::istream& in, std::string_view source_name) {
+  LineReader reader(in, source_name);
+  std::string line;
+  if (!reader.next(line) || line != kTraceHeader) reader.fail("expected header '" + std::string(kTraceHeader) + "'");
+
+  std::vector<Pod> pods;
+  while (reader.next(line)) {
+    if (line.empty()) continue;
+    const auto f = split(line, ',');
+    if (f.size() != 9) reader.fail("expected 9 columns, got " + std::to_string(f.size()));
+    Pod pod;
+    pod.arrival_ms = parse_int(f[0], "arrival_ms", reader);
+    pod.duration_ms = parse_int(f[1], "duration_ms", reader);
+    pod.requests = {parse_int(f[2], "cpu_m", reader), parse_int(f[3], "mem_mib", reader)};
+    const std::int64_t priority = parse_int(f[4], "priority", reader);
+    if (pod.arrival_ms < 0) reader.fail("arrival_ms must not be negative");
+    if (!pods.empty() && pod.arrival_ms < pods.back().arrival_ms) reader.fail("arrival_ms must be non-decreasing");
+    if (pod.duration_ms < 1) reader.fail("duration_ms must be at least 1");
+    if (pod.requests.cpu_m < 1 || pod.requests.mem_mib < 1) reader.fail("cpu_m and mem_mib must be at least 1");
+    if (priority < 0 || priority > kMaxPriority) reader.fail("priority must be in [0, 1000000]");
+    pod.priority = static_cast<std::int32_t>(priority);
+    pod.labels = to_labels(parse_pairs(f[5], reader));
+    pod.node_selector = to_labels(parse_pairs(f[6], reader));
+    pod.tolerations = parse_pairs(f[7], reader);
+    if (!f[8].empty()) {
+      const auto bar = f[8].find('|');
+      if (bar == std::string_view::npos) reader.fail("anti_affinity must be '<hostname|zone>|key=value'");
+      const std::string_view topology = f[8].substr(0, bar);
+      if (topology != "hostname" && topology != "zone") reader.fail("anti_affinity topology must be hostname or zone");
+      pod.anti_affinity = AntiAffinity{std::string(topology), parse_key_value(f[8].substr(bar + 1), reader.where())};
+    }
+    pods.push_back(std::move(pod));
+  }
+  return pods;
+}
+
+void write_trace_csv(std::ostream& out, std::span<const Pod> pods) {
+  out << kTraceHeader << '\n';
+  for (const Pod& p : pods) {
+    out << p.arrival_ms << ',' << p.duration_ms << ',' << p.requests.cpu_m << ',' << p.requests.mem_mib << ','
+        << p.priority << ',';
+    write_pairs(out, p.labels);
+    out << ',';
+    write_pairs(out, p.node_selector);
+    out << ',';
+    write_pairs(out, p.tolerations);
+    out << ',';
+    if (p.anti_affinity) {
+      out << p.anti_affinity->topology_key << '|' << p.anti_affinity->match.key << '='
+          << p.anti_affinity->match.value;
+    }
+    out << '\n';
+  }
+}
+
+std::vector<NodeEvent> read_node_events_csv(std::istream& in, std::string_view source_name) {
+  LineReader reader(in, source_name);
+  std::string line;
+  if (!reader.next(line) || line != kNodeEventsHeader) {
+    reader.fail("expected header '" + std::string(kNodeEventsHeader) + "'");
+  }
+  std::vector<NodeEvent> events;
+  while (reader.next(line)) {
+    if (line.empty()) continue;
+    const auto f = split(line, ',');
+    if (f.size() != 3) reader.fail("expected 3 columns, got " + std::to_string(f.size()));
+    NodeEvent e;
+    e.time_ms = parse_int(f[0], "time_ms", reader);
+    if (e.time_ms < 0) reader.fail("time_ms must not be negative");
+    if (!events.empty() && e.time_ms < events.back().time_ms) reader.fail("time_ms must be non-decreasing");
+    if (f[1] == "fail") {
+      e.action = NodeEvent::Action::Fail;
+    } else if (f[1] == "add") {
+      e.action = NodeEvent::Action::Add;
+    } else {
+      reader.fail("action must be 'fail' or 'add'");
+    }
+    if (f[2].empty()) reader.fail("target must not be empty");
+    e.target = std::string(f[2]);
+    events.push_back(std::move(e));
+  }
+  return events;
+}
+
+std::vector<Pod> load_trace(const std::filesystem::path& path) {
+  std::ifstream in = open(path);
+  return read_trace_csv(in, path.string());
+}
+
+std::vector<NodeEvent> load_node_events(const std::filesystem::path& path) {
+  std::ifstream in = open(path);
+  return read_node_events_csv(in, path.string());
+}
+
+}  // namespace ksim
