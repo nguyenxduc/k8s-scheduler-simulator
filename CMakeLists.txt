@@ -43,6 +43,8 @@ target_include_directories(ksim_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ksim_core PUBLIC nlohmann_json::nlohmann_json)
 ksim_set_warnings(ksim_core)
 
+add_subdirectory(apps)
+
 if(KSIM_BUILD_TESTS)
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz

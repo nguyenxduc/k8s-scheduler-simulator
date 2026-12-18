@@ -12,10 +12,19 @@ add_executable(ksim_tests
   test_metrics.cpp
   test_scheduler.cpp
   test_simulator.cpp
+  test_cli.cpp
 )
-target_link_libraries(ksim_tests PRIVATE ksim_core GTest::gtest_main)
+target_link_libraries(ksim_tests PRIVATE ksim_core ksim_cli GTest::gtest_main)
 target_compile_definitions(ksim_tests PRIVATE KSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 ksim_set_warnings(ksim_tests)
 
 include(GoogleTest)
 gtest_discover_tests(ksim_tests DISCOVERY_TIMEOUT 60)
+
+# The real binary must exit non-zero on a malformed trace.
+add_test(NAME cli_bad_trace
+  COMMAND ksim run
+    --cluster ${PROJECT_SOURCE_DIR}/examples/cluster.json
+    --trace ${PROJECT_SOURCE_DIR}/tests/data/bad-trace.csv
+    --strategy ${PROJECT_SOURCE_DIR}/examples/strategy-default.json)
+set_tests_properties(cli_bad_trace PROPERTIES WILL_FAIL TRUE)

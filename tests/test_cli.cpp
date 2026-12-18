@@ -1,0 +1,99 @@
+#include "cli.hpp"
+
+#include "ksim/trace.hpp"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+const std::string kSrc = KSIM_SOURCE_DIR;
+
+struct CliRun {
+  int code;
+  std::string out;
+  std::string err;
+};
+
+CliRun cli(std::vector<std::string> args) {
+  std::vector<std::string_view> views(args.begin(), args.end());
+  std::ostringstream out, err;
+  const int code = ksim::run_cli(views, out, err);
+  return {code, out.str(), err.str()};
+}
+
+class CliTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    dir = fs::temp_directory_path() /
+          ("ksim_cli_" + std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+  }
+  void TearDown() override { fs::remove_all(dir); }
+  std::string path(const char* name) const { return (dir / name).string(); }
+  std::string gen_trace(int pods) {
+    const std::string trace = path("trace.csv");
+    EXPECT_EQ(cli({"gen", "--out", trace, "--pods", std::to_string(pods)}).code, 0);
+    return trace;
+  }
+  fs::path dir;
+};
+
+}  // namespace
+
+TEST_F(CliTest, GenWritesTrace) {
+  EXPECT_EQ(ksim::load_trace(gen_trace(50)).size(), 50u);
+}
+
+TEST_F(CliTest, RunPrintsSummary) {
+  const std::string trace = gen_trace(200);
+  CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                  kSrc + "/examples/strategy-default.json", "--check-invariants"});
+  EXPECT_EQ(r.code, 0) << r.err;
+  EXPECT_NE(r.out.find("pods_scheduled: 200"), std::string::npos) << r.out;
+}
+
+TEST_F(CliTest, RunWritesOutDir) {
+  const std::string trace = gen_trace(20);
+  const std::string out = path("results");
+  CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                  kSrc + "/examples/strategy-default.json", "--out", out});
+  EXPECT_EQ(r.code, 0) << r.err;
+  EXPECT_TRUE(fs::exists(fs::path(out) / "summary.json"));
+  EXPECT_TRUE(fs::exists(fs::path(out) / "timeline.csv"));
+}
+
+TEST_F(CliTest, UnknownFlagExit2) {
+  CliRun r = cli({"run", "--bogus", "x"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("--bogus"), std::string::npos) << r.err;
+  EXPECT_EQ(cli({"explode"}).code, 2);
+  EXPECT_EQ(cli({}).code, 2);
+  EXPECT_EQ(cli({"gen", "--out"}).code, 2);  // missing value
+}
+
+TEST_F(CliTest, MissingRequiredFlagExit2) {
+  CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("--trace"), std::string::npos) << r.err;
+}
+
+TEST_F(CliTest, HelpExit0) {
+  CliRun r = cli({"--help"});
+  EXPECT_EQ(r.code, 0);
+  EXPECT_NE(r.out.find("ksim run"), std::string::npos);
+}
+
+TEST_F(CliTest, BadTraceExit2) {
+  CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", kSrc + "/tests/data/bad-trace.csv",
+                  "--strategy", kSrc + "/examples/strategy-default.json"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find(":3:"), std::string::npos) << r.err;
+}
