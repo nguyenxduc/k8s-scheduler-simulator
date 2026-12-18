@@ -45,4 +45,44 @@ bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node) 
          passes_non_resource_filters(state, pod, node);
 }
 
+namespace {
+
+struct UsedPercent {
+  std::int64_t cpu;
+  std::int64_t mem;
+};
+
+UsedPercent used_percent(const ClusterState& state, const Pod& pod, NodeId node) {
+  const Node& n = state.node(node);
+  const Resources used = n.allocated + pod.requests;
+  return {used.cpu_m * 100 / n.allocatable.cpu_m, used.mem_mib * 100 / n.allocatable.mem_mib};
+}
+
+}  // namespace
+
+std::int64_t score_least_allocated(const ClusterState& state, const Pod& pod, NodeId node) {
+  const auto [pc, pm] = used_percent(state, pod, node);
+  return ((100 - pc) + (100 - pm)) / 2;
+}
+
+std::int64_t score_most_allocated(const ClusterState& state, const Pod& pod, NodeId node) {
+  const auto [pc, pm] = used_percent(state, pod, node);
+  return (pc + pm) / 2;
+}
+
+std::int64_t score_balanced_allocation(const ClusterState& state, const Pod& pod, NodeId node) {
+  // kube-scheduler: (1 - stddev) * 100; for two resources stddev = |a - b| / 2.
+  const auto [pc, pm] = used_percent(state, pod, node);
+  const std::int64_t diff = pc > pm ? pc - pm : pm - pc;
+  return 100 - diff / 2;
+}
+
+std::int64_t weighted_score(const ClusterState& state, const Pod& pod, NodeId node, const ScoreWeights& w) {
+  std::int64_t total = 0;
+  if (w.least_allocated != 0) total += w.least_allocated * score_least_allocated(state, pod, node);
+  if (w.most_allocated != 0) total += w.most_allocated * score_most_allocated(state, pod, node);
+  if (w.balanced_allocation != 0) total += w.balanced_allocation * score_balanced_allocation(state, pod, node);
+  return total;
+}
+
 }  // namespace ksim

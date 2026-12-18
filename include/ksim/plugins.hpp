@@ -21,4 +21,22 @@ bool filter_pod_anti_affinity(const ClusterState& state, const Pod& pod, NodeId 
 bool passes_non_resource_filters(const ClusterState& state, const Pod& pod, NodeId node);
 bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node);
 
+// Score plugins: 0..100 each, computed on the node as it would be after placing the pod.
+// Integer math throughout, like kube-scheduler, so scores never depend on float rounding.
+
+struct ScoreWeights {
+  std::int64_t least_allocated = 1;
+  std::int64_t most_allocated = 0;
+  std::int64_t balanced_allocation = 1;
+};
+
+// Prefers emptier nodes: spreads load (kube-scheduler's default).
+std::int64_t score_least_allocated(const ClusterState& state, const Pod& pod, NodeId node);
+// Prefers fuller nodes: packs pods so fewer nodes are needed (bin-packing).
+std::int64_t score_most_allocated(const ClusterState& state, const Pod& pod, NodeId node);
+// Prefers nodes whose CPU and memory usage stay similar, avoiding stranded capacity
+// (e.g. CPU full while memory sits idle).
+std::int64_t score_balanced_allocation(const ClusterState& state, const Pod& pod, NodeId node);
+std::int64_t weighted_score(const ClusterState& state, const Pod& pod, NodeId node, const ScoreWeights& weights);
+
 }  // namespace ksim
