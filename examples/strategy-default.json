@@ -1,0 +1,8 @@
+{
+  "name": "kube-default",
+  "placement": "kube-default",
+  "search": "segtree",
+  "score_weights": { "least_allocated": 1, "most_allocated": 0, "balanced_allocation": 1 },
+  "preemption": "greedy",
+  "autoscaler": "greedy"
+}

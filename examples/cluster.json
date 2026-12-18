@@ -1,0 +1,27 @@
+{
+  "node_types": [
+    {
+      "name": "small",
+      "cpu_m": 4000,
+      "mem_mib": 16384,
+      "hourly_cost_cents": 20,
+      "initial_count": 20,
+      "zones": ["a", "b", "c"]
+    },
+    {
+      "name": "large",
+      "cpu_m": 16000,
+      "mem_mib": 65536,
+      "hourly_cost_cents": 70,
+      "initial_count": 5,
+      "zones": ["a", "b", "c"]
+    }
+  ],
+  "autoscaler": {
+    "enabled": true,
+    "min_nodes": 25,
+    "max_nodes": 200,
+    "tick_ms": 10000,
+    "idle_ms": 600000
+  }
+}
