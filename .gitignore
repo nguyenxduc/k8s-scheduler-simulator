@@ -7,7 +7,7 @@ cmake-build-*/
 *.user
 CMakeUserPresets.json
 results/
-data/
+/data/
 __pycache__/
 .omc/
 .superpowers/
