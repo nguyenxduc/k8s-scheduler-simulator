@@ -1,0 +1,190 @@
+#include "ksim/cluster_state.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace ksim {
+
+namespace {
+
+std::string index_key(std::string_view topology_key, std::string_view topology_value, const KeyValue& label) {
+  std::string key;
+  key.reserve(topology_key.size() + topology_value.size() + label.key.size() + label.value.size() + 3);
+  key.append(topology_key).append("=").append(topology_value).append("|");
+  key.append(label.key).append("=").append(label.value);
+  return key;
+}
+
+}  // namespace
+
+ClusterState::ClusterState(std::vector<NodeType> types)
+    : types_(std::move(types)), added_per_type_(types_.size(), 0) {}
+
+NodeId ClusterState::add_node(std::uint32_t type_index, SimTime now) {
+  const NodeType& type = types_.at(type_index);
+  Node node;
+  node.id = static_cast<NodeId>(nodes_.size());
+  node.name = type.name + "-" + std::to_string(node.id);
+  node.type_index = type_index;
+  node.allocatable = type.allocatable;
+  node.labels = type.labels;
+  node.taints = type.taints;
+  node.added_ms = now;
+  std::uint32_t& added = added_per_type_[type_index];
+  if (!type.zones.empty()) node.labels["zone"] = type.zones[added % type.zones.size()];
+  ++added;
+  nodes_.push_back(std::move(node));
+  ++alive_count_;
+  notify(nodes_.back().id);
+  return nodes_.back().id;
+}
+
+PodId ClusterState::add_pod(Pod pod) {
+  pod.id = static_cast<PodId>(pods_.size());
+  pods_.push_back(std::move(pod));
+  return pods_.back().id;
+}
+
+void ClusterState::bind(PodId pod_id, NodeId node_id, SimTime now) {
+  Pod& pod = pods_.at(pod_id);
+  Node& node = nodes_.at(node_id);
+  if (pod.state != PodState::Pending) throw std::logic_error("bind: pod " + std::to_string(pod_id) + " is not pending");
+  if (!node.alive) throw std::logic_error("bind: node " + node.name + " is dead");
+  if (!fits_in(pod.requests, free(node_id))) {
+    throw std::logic_error("bind: pod " + std::to_string(pod_id) + " does not fit on " + node.name);
+  }
+  pod.state = PodState::Running;
+  pod.node = node_id;
+  if (!pod.first_bind_ms) pod.first_bind_ms = now;
+  node.allocated += pod.requests;
+  node.pods.push_back(pod_id);
+  ++node.generation;
+  index_pod(pod, node_id, +1);
+  notify(node_id);
+}
+
+void ClusterState::release(PodId pod_id) {
+  Pod& pod = pods_.at(pod_id);
+  if (pod.state != PodState::Running || !pod.node) {
+    throw std::logic_error("pod " + std::to_string(pod_id) + " is not running");
+  }
+  NodeId node_id = *pod.node;
+  Node& node = nodes_[node_id];
+  node.allocated -= pod.requests;
+  std::erase(node.pods, pod_id);
+  ++node.generation;
+  index_pod(pod, node_id, -1);
+  pod.node.reset();
+  notify(node_id);
+}
+
+void ClusterState::unbind(PodId pod_id) {
+  release(pod_id);
+  Pod& pod = pods_[pod_id];
+  pod.state = PodState::Pending;
+  ++pod.generation;
+}
+
+void ClusterState::finish(PodId pod_id) {
+  release(pod_id);
+  pods_[pod_id].state = PodState::Succeeded;
+}
+
+std::vector<PodId> ClusterState::fail_node(NodeId node_id, SimTime now) {
+  Node& node = nodes_.at(node_id);
+  if (!node.alive) throw std::logic_error("fail_node: node " + node.name + " is already dead");
+  std::vector<PodId> evicted = node.pods;
+  std::sort(evicted.begin(), evicted.end());
+  for (PodId p : evicted) unbind(p);
+  node.alive = false;
+  node.removed_ms = now;
+  --alive_count_;
+  notify(node_id);
+  return evicted;
+}
+
+void ClusterState::remove_node(NodeId node_id, SimTime now) {
+  Node& node = nodes_.at(node_id);
+  if (!node.alive || !node.pods.empty()) {
+    throw std::logic_error("remove_node: node " + node.name + " is not alive and empty");
+  }
+  node.alive = false;
+  node.removed_ms = now;
+  --alive_count_;
+  notify(node_id);
+}
+
+std::optional<NodeId> ClusterState::find_node(std::string_view name) const {
+  for (const Node& n : nodes_) {
+    if (n.name == name) return n.id;
+  }
+  return std::nullopt;
+}
+
+Resources ClusterState::free(NodeId node_id) const {
+  const Node& node = nodes_.at(node_id);
+  return node.allocatable - node.allocated;
+}
+
+std::string ClusterState::topology_value(NodeId node_id, std::string_view key) const {
+  const Node& node = nodes_.at(node_id);
+  if (key == "hostname") return node.name;
+  auto it = node.labels.find(std::string(key));
+  return it == node.labels.end() ? std::string{} : it->second;
+}
+
+std::int32_t ClusterState::anti_affinity_count(std::string_view topology_key, std::string_view topology_value,
+                                               const KeyValue& label) const {
+  auto it = anti_affinity_index_.find(index_key(topology_key, topology_value, label));
+  return it == anti_affinity_index_.end() ? 0 : it->second;
+}
+
+void ClusterState::index_pod(const Pod& pod, NodeId node_id, int delta) {
+  const std::string host = topology_value(node_id, "hostname");
+  const std::string zone = topology_value(node_id, "zone");
+  for (const auto& [k, v] : pod.labels) {
+    const KeyValue label{k, v};
+    for (std::string key : {index_key("hostname", host, label), index_key("zone", zone, label)}) {
+      auto& count = anti_affinity_index_[key];
+      count += delta;
+      if (count == 0) anti_affinity_index_.erase(key);
+    }
+  }
+}
+
+void ClusterState::notify(NodeId node_id) const {
+  if (listener_) listener_(node_id);
+}
+
+std::optional<std::string> ClusterState::check_invariants() const {
+  for (const Node& node : nodes_) {
+    if (!node.alive) {
+      if (!node.pods.empty()) return "dead node " + node.name + " still has pods";
+      continue;
+    }
+    Resources sum;
+    for (PodId p : node.pods) {
+      const Pod& pod = pods_.at(p);
+      if (pod.state != PodState::Running || pod.node != node.id) {
+        return "node " + node.name + " lists pod " + std::to_string(p) + " that is not running on it";
+      }
+      sum += pod.requests;
+    }
+    if (sum != node.allocated) return "node " + node.name + " allocation does not match its pods";
+    if (!fits_in(node.allocated, node.allocatable)) return "node " + node.name + " is over-allocated";
+  }
+  for (const Pod& pod : pods_) {
+    if (pod.state == PodState::Running) {
+      if (!pod.node) return "running pod " + std::to_string(pod.id) + " has no node";
+      const Node& node = nodes_.at(*pod.node);
+      if (std::find(node.pods.begin(), node.pods.end(), pod.id) == node.pods.end()) {
+        return "running pod " + std::to_string(pod.id) + " missing from node " + node.name;
+      }
+    } else if (pod.node) {
+      return "non-running pod " + std::to_string(pod.id) + " still has a node";
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace ksim
