@@ -13,21 +13,31 @@ bool filter_node_unschedulable(const ClusterState& state, const Pod&, NodeId nod
   return n.alive && n.schedulable;
 }
 
-bool filter_node_selector(const ClusterState& state, const Pod& pod, NodeId node) {
+std::optional<KeyValue> first_missing_label(const ClusterState& state, const Pod& pod, NodeId node) {
   const Labels& labels = state.node(node).labels;
-  return std::all_of(pod.node_selector.begin(), pod.node_selector.end(), [&](const auto& kv) {
-    auto it = labels.find(kv.first);
-    return it != labels.end() && it->second == kv.second;
-  });
+  for (const auto& [k, v] : pod.node_selector) {
+    auto it = labels.find(k);
+    if (it == labels.end() || it->second != v) return KeyValue{k, v};
+  }
+  return std::nullopt;
+}
+
+bool filter_node_selector(const ClusterState& state, const Pod& pod, NodeId node) {
+  return !first_missing_label(state, pod, node);
+}
+
+std::optional<KeyValue> first_untolerated_taint(const ClusterState& state, const Pod& pod, NodeId node) {
+  for (const KeyValue& taint : state.node(node).taints) {
+    const bool tolerated = std::any_of(pod.tolerations.begin(), pod.tolerations.end(), [&](const KeyValue& t) {
+      return t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
+    });
+    if (!tolerated) return taint;
+  }
+  return std::nullopt;
 }
 
 bool filter_taint_toleration(const ClusterState& state, const Pod& pod, NodeId node) {
-  const auto& taints = state.node(node).taints;
-  return std::all_of(taints.begin(), taints.end(), [&](const KeyValue& taint) {
-    return std::any_of(pod.tolerations.begin(), pod.tolerations.end(), [&](const KeyValue& t) {
-      return t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
-    });
-  });
+  return !first_untolerated_taint(state, pod, node);
 }
 
 bool filter_pod_anti_affinity(const ClusterState& state, const Pod& pod, NodeId node) {

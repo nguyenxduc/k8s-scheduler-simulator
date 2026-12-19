@@ -2,6 +2,8 @@
 
 #include "ksim/cluster_state.hpp"
 
+#include <optional>
+
 namespace ksim {
 
 // Filter plugins, as in kube-scheduler's framework: each one can veto a node.
@@ -16,6 +18,12 @@ bool filter_taint_toleration(const ClusterState& state, const Pod& pod, NodeId n
 // Simplification vs kube-scheduler: only the incoming pod's required anti-affinity term is
 // checked, not the terms of pods already running (one-directional).
 bool filter_pod_anti_affinity(const ClusterState& state, const Pod& pod, NodeId node);
+
+// The first reason the filter above fails, or nullopt if it passes (the filters are `!` of these).
+// node_selector pair absent from, or different on, the node.
+std::optional<KeyValue> first_missing_label(const ClusterState& state, const Pod& pod, NodeId node);
+// First node taint that no pod toleration matches.
+std::optional<KeyValue> first_untolerated_taint(const ClusterState& state, const Pod& pod, NodeId node);
 
 // Every filter except ResourcesFit: the nodes where preemption could help.
 bool passes_non_resource_filters(const ClusterState& state, const Pod& pod, NodeId node);

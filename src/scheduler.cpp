@@ -211,28 +211,11 @@ Explanation Scheduler::explain(PodId pod_id) const {
     add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
         "needs " + res_text(pod.requests) + ", free " + res_text(state_.free(n)));
 
-    std::string label_reason;
-    for (const auto& [k, v] : pod.node_selector) {
-      auto it = node.labels.find(k);
-      if (it == node.labels.end() || it->second != v) {
-        label_reason = "label " + k + "=" + v + " missing";
-        break;
-      }
-    }
-    add("NodeSelector", filter_node_selector(state_, pod, n), label_reason);
+    const auto missing = first_missing_label(state_, pod, n);
+    add("NodeSelector", !missing, missing ? "label " + missing->key + "=" + missing->value + " missing" : "");
 
-    std::string taint_reason;
-    for (const KeyValue& taint : node.taints) {
-      bool tolerated = false;
-      for (const KeyValue& t : pod.tolerations) {
-        tolerated = tolerated || t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
-      }
-      if (!tolerated) {
-        taint_reason = "taint " + taint.key + "=" + taint.value + " not tolerated";
-        break;
-      }
-    }
-    add("TaintToleration", filter_taint_toleration(state_, pod, n), taint_reason);
+    const auto taint = first_untolerated_taint(state_, pod, n);
+    add("TaintToleration", !taint, taint ? "taint " + taint->key + "=" + taint->value + " not tolerated" : "");
 
     std::string anti_reason;
     if (pod.anti_affinity) {

@@ -132,6 +132,7 @@ TEST(ExplainTest, TableConsistentWithChoice) {
       std::int64_t best_total = 0;
       for (const NodeExplanation& n : ex.nodes) {
         ASSERT_EQ(n.filters.size(), 5u);
+        for (const FilterResult& f : n.filters) EXPECT_EQ(f.passed, f.reason.empty()) << f.plugin;
         if (!n.feasible) {
           const bool failed_with_reason = std::any_of(n.filters.begin(), n.filters.end(), [](const FilterResult& f) {
             return !f.passed && !f.reason.empty();
