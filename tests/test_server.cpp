@@ -74,7 +74,7 @@ struct Running {
     return check(r, expect);
   }
   json del(const std::string& path, int expect = 200) {
-    auto r = cli.Delete(path);
+    auto r = cli.Delete(path, httplib::Headers{{"Content-Type", "application/json"}});
     return check(r, expect);
   }
 
@@ -284,6 +284,16 @@ TEST(ServerTest, BadJson400AndOversized413) {
   s.post("/api/simulate", {{"trace", "sample"}, {"use_playground_nodes", "yes"}, {"strategies", json::array({"strategy-default"})}}, 400);
   s.post("/api/simulate", {{"trace", 1}, {"strategies", json::array({"strategy-default"})}}, 400);
 
+  // Nesting deep enough to overflow the stack of a recursive copy or dump is refused up front.
+  const std::string deep = std::string(200000, '[') + std::string(200000, ']');
+  s.post_raw("/api/simulate", R"({"trace":"sample","strategies":[{"x":)" + deep + "}]}", 400);
+  s.post_raw("/api/snapshot", R"({"format_version":1,"strategy":{"x":)" + deep + R"(},"nodes":[],"pods":[]})", 400);
+  s.put("/api/strategy", R"({"x":)" + deep + "}", 400);
+  s.post_raw("/api/import/kubectl", R"({"kind":"List","items":)" + deep + "}", 400);
+  s.post_raw("/api/pods", R"({"name":"x","cpu_m":1,"mem_mib":1,"labels":)" + std::string(65, '[') + std::string(65, ']') + "}", 400);
+  // Brackets inside strings are not nesting.
+  s.post("/api/pods", {{"name", std::string(1000, '[') + "\\\"" + std::string(1000, '{')}, {"cpu_m", 1}, {"mem_mib", 1}});
+
   // Pod ids are digits only and in range.
   s.post("/api/pods/abc/schedule", json::object(), 400);
   s.post("/api/pods/-1/explain", json::object(), 400);
@@ -300,6 +310,42 @@ TEST(ServerTest, BadJson400AndOversized413) {
   ASSERT_FALSE(err.is_discarded()) << r->body;
   EXPECT_TRUE(err["error"].is_string());
   s.get("/api/state");
+}
+
+TEST(ServerTest, ForeignHostOriginAndContentTypeRejected) {
+  Running s;
+  const std::string port = std::to_string(s.server.bound_port());
+  auto status = [](const httplib::Result& r) { return r ? r->status : -1; };
+  auto forbidden = [](const httplib::Result& r) {
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->status, 403) << r->body;
+    const json j = json::parse(r->body, nullptr, false);
+    EXPECT_TRUE(!j.is_discarded() && j.contains("error") && j["error"].is_string()) << r->body;
+  };
+
+  // DNS rebinding: a foreign Host is refused, for the API and the static files alike.
+  forbidden(s.cli.Get("/api/state", httplib::Headers{{"Host", "evil.example:" + port}}));
+  forbidden(s.cli.Get("/", httplib::Headers{{"Host", "evil.example:" + port}}));
+  forbidden(s.cli.Get("/api/state", httplib::Headers{{"Host", "127.0.0.1:1"}}));  // wrong port
+  forbidden(s.cli.Get("/api/state", httplib::Headers{{"Host", "localhost.evil.example:" + port}}));
+  EXPECT_EQ(status(s.cli.Get("/api/state", httplib::Headers{{"Host", "localhost:" + port}})), 200);
+  EXPECT_EQ(status(s.cli.Get("/api/state", httplib::Headers{{"Host", "LocalHost:" + port}})), 200);
+  EXPECT_EQ(status(s.cli.Get("/api/state", httplib::Headers{{"Host", "[::1]:" + port}})), 200);
+  EXPECT_EQ(status(s.cli.Get("/api/state")), 200);  // 127.0.0.1:port
+
+  // CSRF: writes must be JSON (a cross-site page cannot send that without a preflight)...
+  forbidden(s.cli.Post("/api/reset", "{}", "text/plain"));
+  forbidden(s.cli.Post("/api/reset", "a=b", "application/x-www-form-urlencoded"));
+  forbidden(s.cli.Post("/api/reset", httplib::Headers{}, "", ""));
+  forbidden(s.cli.Delete("/api/pods/0"));
+  forbidden(s.cli.Put("/api/strategy", "{}", "text/plain"));
+  EXPECT_EQ(status(s.cli.Post("/api/reset", "{}", "Application/JSON; charset=utf-8")), 200);
+  // ...and come from our own origin when they say where they come from.
+  forbidden(s.cli.Post("/api/reset", httplib::Headers{{"Origin", "http://evil.example"}}, "{}", "application/json"));
+  forbidden(s.cli.Post("/api/reset", httplib::Headers{{"Origin", "null"}}, "{}", "application/json"));
+  forbidden(s.cli.Post("/api/reset", httplib::Headers{{"Origin", "http://localhost:1"}}, "{}", "application/json"));
+  EXPECT_EQ(status(s.cli.Post("/api/reset", httplib::Headers{{"Origin", "http://localhost:" + port}}, "{}", "application/json")), 200);
+  EXPECT_EQ(status(s.cli.Post("/api/reset", httplib::Headers{{"Origin", "http://127.0.0.1:" + port}}, "{}", "application/json")), 200);
 }
 
 TEST(ServerTest, UnknownIds404) {

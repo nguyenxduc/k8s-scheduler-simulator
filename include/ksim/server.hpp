@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace httplib {
 class Server;
@@ -55,6 +56,7 @@ class Server {
   std::string last_job_;
   std::unique_ptr<httplib::Server> http_;
   int port_ = 0;
+  std::vector<std::string> allowed_hosts_;  // "name:port", lower case; fixed before run()
 };
 
 }  // namespace ksim

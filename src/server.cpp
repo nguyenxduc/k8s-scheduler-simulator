@@ -4,10 +4,13 @@
 
 #include <httplib.h>
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <climits>
 #include <cstdint>
 #include <exception>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -31,7 +34,33 @@ void ok(Response& res) { reply(res, {{"ok", true}}); }
 
 // ---- request input: every shape and range is checked; bad input is an InputError ----
 
+constexpr int kMaxDepth = 64;
+
+// nlohmann parses iteratively but copies, dumps and destroys recursively: a deeply nested body
+// would overflow the stack. Count bracket depth outside strings before anything parses it.
+void check_depth(std::string_view body) {
+  int depth = 0;
+  bool in_string = false;
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    const char c = body[i];
+    if (in_string) {
+      if (c == '\\') {
+        ++i;  // skip the escaped character
+      } else if (c == '"') {
+        in_string = false;
+      }
+    } else if (c == '"') {
+      in_string = true;
+    } else if (c == '[' || c == '{') {
+      if (++depth > kMaxDepth) fail("request body is nested deeper than " + std::to_string(kMaxDepth) + " levels");
+    } else if (c == ']' || c == '}') {
+      --depth;
+    }
+  }
+}
+
 json body_json(const Request& req) {
+  check_depth(req.body);
   json j = json::parse(req.body, nullptr, false);
   if (j.is_discarded()) fail("request body is not valid JSON");
   return j;
@@ -231,6 +260,17 @@ json job_json(const JobStatus& s) {
           {"unpriced_nodes", s.unpriced_nodes}, {"error", s.error}};
 }
 
+std::string lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string trim(std::string s) {
+  const auto b = s.find_first_not_of(" \t");
+  if (b == std::string::npos) return "";
+  return s.substr(b, s.find_last_not_of(" \t") - b + 1);
+}
+
 bool safe_name(const std::string& s) {
   if (s.empty()) return false;
   for (char c : s) {
@@ -252,6 +292,12 @@ Server::Server(ServeOptions options)
   routes();
   port_ = opt_.port == 0 ? http_->bind_to_any_port(opt_.host) : (http_->bind_to_port(opt_.host, opt_.port) ? opt_.port : -1);
   if (port_ < 0) fail("cannot listen on " + opt_.host + ":" + std::to_string(opt_.port));
+  // Host values a browser sends for this server; Origin is "http://" + one of them.
+  const std::string bound = opt_.host.find(':') == std::string::npos ? opt_.host : "[" + opt_.host + "]";
+  for (const std::string& name : {std::string("localhost"), std::string("127.0.0.1"), std::string("[::1]"), lower(bound)}) {
+    allowed_hosts_.push_back(name + ":" + std::to_string(port_));
+    if (port_ == 80) allowed_hosts_.push_back(name);  // the default port is left out
+  }
   try {
     if (opt_.kube_proxy) start_sync(*opt_.kube_proxy);
   } catch (...) {
@@ -297,6 +343,30 @@ void Server::routes() {
     if (!res.body.empty()) return;
     reply(res, {{"error", res.status == httplib::StatusCode::PayloadTooLarge_413 ? std::string("request body is larger than 50 MB")
                                                                                  : std::string(httplib::status_message(res.status))}});
+  });
+  // DNS rebinding: a page on another name that resolves here sends its own name as Host.
+  // CSRF: a cross-site page cannot send Content-Type: application/json without a CORS preflight,
+  // which this server never answers; Origin, when sent, must be this server.
+  h.set_pre_routing_handler([this](const Request& req, Response& res) {
+    auto allowed = [this](const std::string& host) {
+      return std::find(allowed_hosts_.begin(), allowed_hosts_.end(), lower(host)) != allowed_hosts_.end();
+    };
+    std::string why;
+    if (!allowed(req.get_header_value("Host"))) {
+      why = "Host '" + req.get_header_value("Host") + "' is not allowed; use http://127.0.0.1:" + std::to_string(port_) + "/";
+    } else if (req.method != "GET" && req.method != "HEAD") {
+      const std::string type = req.get_header_value("Content-Type");
+      const std::string origin = req.get_header_value("Origin");
+      if (trim(lower(type.substr(0, type.find(';')))) != "application/json") {
+        why = "write requests need Content-Type: application/json";
+      } else if (req.has_header("Origin") && !(lower(origin).rfind("http://", 0) == 0 && allowed(origin.substr(7)))) {
+        why = "Origin '" + origin + "' is not allowed";
+      }
+    }
+    if (why.empty()) return httplib::Server::HandlerResponse::Unhandled;
+    res.status = httplib::StatusCode::Forbidden_403;
+    reply(res, {{"error", why}});
+    return httplib::Server::HandlerResponse::Handled;
   });
   // An oversized body announced with "Expect: 100-continue" (curl, cpp-httplib) is refused before
   // it is sent, so the client reads the 413 instead of a reset connection.
@@ -401,6 +471,7 @@ void Server::routes() {
   });
 
   h.Put("/api/strategy", [this](const Request& req, Response& res) {
+    check_depth(req.body);
     pg_.set_strategy(parse_strategy_config(req.body, "strategy"));
     ok(res);
   });
@@ -443,7 +514,8 @@ void Server::routes() {
     r.trace = as_string(required(b, "trace", "simulate"), "trace");
     if (const json* f = field(b, "generate_pods")) r.generate_pods = static_cast<std::uint32_t>(as_int(*f, "generate_pods", 0, UINT32_MAX));
     if (const json* f = field(b, "use_playground_nodes")) r.use_playground_nodes = as_bool(*f, "use_playground_nodes");
-    const json list = required(b, "strategies", "simulate");
+    const std::string simulate = "simulate";
+    const json& list = required(b, "strategies", simulate);
     if (!list.is_array()) fail("strategies must be an array");
     for (std::size_t i = 0; i < list.size(); ++i) {
       const json& s = list[i];
