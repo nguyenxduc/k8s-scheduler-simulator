@@ -1,0 +1,497 @@
+#include "ksim/playground.hpp"
+
+#include "ksim/kube_mapping.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <set>
+#include <string_view>
+#include <unordered_map>
+
+namespace ksim {
+namespace {
+
+using json = nlohmann::json;
+
+constexpr int kSnapshotFormat = 1;
+
+[[noreturn]] void fail(const std::string& message) { throw InputError(message); }
+
+const char* origin_name(Origin o) { return o == Origin::Local ? "local" : "live"; }
+
+// ---- validation of values that reach the engine ----
+
+void check_resources(Resources r, const std::string& what) {
+  auto ok = [](std::int64_t v) { return v >= 0 && v <= kMaxResource; };
+  if (!ok(r.cpu_m) || !ok(r.mem_mib)) fail(what + ": cpu_m and mem_mib must be between 0 and " + std::to_string(kMaxResource));
+}
+
+void check_price(std::optional<std::int64_t> cents) {
+  if (cents && (*cents < 0 || *cents > kMaxResource)) fail("hourly_cost_cents must be between 0 and " + std::to_string(kMaxResource));
+}
+
+void check_spec(const NodeSpec& spec) {
+  if (spec.name.empty()) fail("node name must not be empty");
+  check_resources(spec.allocatable, "node '" + spec.name + "'");
+}
+
+void check_pod(const Pod& pod) {
+  check_resources(pod.requests, "pod requests");
+  if (pod.anti_affinity && pod.anti_affinity->topology_key != "hostname" && pod.anti_affinity->topology_key != "zone")
+    fail("anti_affinity topology_key must be 'hostname' or 'zone'");
+}
+
+// ---- JSON out ----
+
+json resources_json(Resources r) { return {{"cpu_m", r.cpu_m}, {"mem_mib", r.mem_mib}}; }
+
+json kv_list_json(const std::vector<KeyValue>& kvs) {
+  json a = json::array();
+  for (const KeyValue& kv : kvs) a.push_back({{"key", kv.key}, {"value", kv.value}});
+  return a;
+}
+
+json strategy_json(const StrategyConfig& s) {
+  return {{"name", s.name},
+          {"placement", s.placement},
+          {"search", s.search},
+          {"sample_percent", s.sample_percent},
+          {"score_weights",
+           {{"least_allocated", s.score_weights.least_allocated},
+            {"most_allocated", s.score_weights.most_allocated},
+            {"balanced_allocation", s.score_weights.balanced_allocation}}},
+          {"preemption", s.preemption},
+          {"autoscaler", s.autoscaler},
+          {"dp",
+           {{"preempt_cpu_unit_m", s.dp.preempt_cpu_unit_m},
+            {"preempt_mem_unit_mib", s.dp.preempt_mem_unit_mib},
+            {"autoscale_cpu_unit_m", s.dp.autoscale_cpu_unit_m},
+            {"autoscale_mem_unit_mib", s.dp.autoscale_mem_unit_mib},
+            {"max_cells", s.dp.max_cells}}},
+          {"backoff", {{"initial_ms", s.backoff.initial_ms}, {"max_ms", s.backoff.max_ms}}},
+          {"threads", s.threads},
+          {"seed", s.seed},
+          {"timeline_interval_ms", s.timeline_interval_ms}};
+}
+
+json node_common_json(const Node& n, const std::optional<std::int64_t>& price) {
+  return {{"name", n.name},
+          {"allocatable", resources_json(n.allocatable)},
+          {"labels", n.labels},
+          {"taints", kv_list_json(n.taints)},
+          {"schedulable", n.schedulable},
+          {"hourly_cost_cents", price ? json(*price) : json(nullptr)}};
+}
+
+json pod_common_json(const Pod& p, const std::string& name, const ClusterState& state) {
+  json aff = nullptr;
+  if (p.anti_affinity) {
+    aff = {{"topology_key", p.anti_affinity->topology_key}, {"key", p.anti_affinity->match.key}, {"value", p.anti_affinity->match.value}};
+  }
+  return {{"name", name},
+          {"requests", resources_json(p.requests)},
+          {"priority", p.priority},
+          {"labels", p.labels},
+          {"node_selector", p.node_selector},
+          {"tolerations", kv_list_json(p.tolerations)},
+          {"anti_affinity", aff},
+          {"evictable", p.evictable},
+          {"node", p.node ? json(state.node(*p.node).name) : json(nullptr)}};
+}
+
+// ---- JSON in: every shape and range is checked, nothing here throws a raw nlohmann error ----
+
+const json& member(const json& obj, const char* key, std::string_view where) {
+  if (!obj.is_object()) fail(std::string(where) + " must be an object");
+  const auto it = obj.find(key);
+  if (it == obj.end()) fail(std::string(where) + ": missing field '" + key + "'");
+  return *it;
+}
+
+std::int64_t as_int(const json& j, const std::string& what, std::int64_t lo, std::int64_t hi) {
+  if (!j.is_number_integer()) fail(what + " must be an integer");
+  if (j.is_number_unsigned() && j.get<std::uint64_t>() > static_cast<std::uint64_t>(hi)) fail(what + " is out of range");
+  const std::int64_t v = j.get<std::int64_t>();
+  if (v < lo || v > hi) fail(what + " is out of range");
+  return v;
+}
+
+std::string as_string(const json& j, const std::string& what) {
+  if (!j.is_string()) fail(what + " must be a string");
+  return j.get<std::string>();
+}
+
+bool as_bool(const json& j, const std::string& what) {
+  if (!j.is_boolean()) fail(what + " must be true or false");
+  return j.get<bool>();
+}
+
+Labels as_labels(const json& j, const std::string& what) {
+  if (!j.is_object()) fail(what + " must be an object of strings");
+  Labels out;
+  for (const auto& [k, v] : j.items()) out[k] = as_string(v, what + "." + k);
+  return out;
+}
+
+std::vector<KeyValue> as_kv_list(const json& j, const std::string& what) {
+  if (!j.is_array()) fail(what + " must be an array");
+  std::vector<KeyValue> out;
+  for (const json& e : j) out.push_back({as_string(member(e, "key", what), what + ".key"), as_string(member(e, "value", what), what + ".value")});
+  return out;
+}
+
+Resources as_resources(const json& j, const std::string& what) {
+  return {as_int(member(j, "cpu_m", what), what + ".cpu_m", 0, kMaxResource), as_int(member(j, "mem_mib", what), what + ".mem_mib", 0, kMaxResource)};
+}
+
+struct NodeIn {
+  NodeSpec spec;
+  std::optional<std::int64_t> price;
+};
+
+struct PodIn {
+  Pod pod;
+  std::string name;
+  std::optional<std::string> node;
+};
+
+NodeIn parse_node(const json& j) {
+  NodeIn n;
+  n.spec.name = as_string(member(j, "name", "node"), "node.name");
+  if (n.spec.name.empty()) fail("node name must not be empty");
+  const std::string where = "node '" + n.spec.name + "'";
+  n.spec.allocatable = as_resources(member(j, "allocatable", where), where + ".allocatable");
+  n.spec.labels = as_labels(member(j, "labels", where), where + ".labels");
+  n.spec.taints = as_kv_list(member(j, "taints", where), where + ".taints");
+  n.spec.schedulable = as_bool(member(j, "schedulable", where), where + ".schedulable");
+  const json& price = member(j, "hourly_cost_cents", where);
+  if (!price.is_null()) n.price = as_int(price, where + ".hourly_cost_cents", 0, kMaxResource);
+  return n;
+}
+
+PodIn parse_pod(const json& j) {
+  PodIn p;
+  p.name = as_string(member(j, "name", "pod"), "pod.name");
+  const std::string where = "pod '" + p.name + "'";
+  p.pod.requests = as_resources(member(j, "requests", where), where + ".requests");
+  p.pod.priority = static_cast<std::int32_t>(as_int(member(j, "priority", where), where + ".priority", INT32_MIN, INT32_MAX));
+  p.pod.labels = as_labels(member(j, "labels", where), where + ".labels");
+  p.pod.node_selector = as_labels(member(j, "node_selector", where), where + ".node_selector");
+  p.pod.tolerations = as_kv_list(member(j, "tolerations", where), where + ".tolerations");
+  p.pod.evictable = as_bool(member(j, "evictable", where), where + ".evictable");
+  const json& aff = member(j, "anti_affinity", where);
+  if (!aff.is_null()) {
+    const std::string w = where + ".anti_affinity";
+    p.pod.anti_affinity = AntiAffinity{as_string(member(aff, "topology_key", w), w + ".topology_key"),
+                                       {as_string(member(aff, "key", w), w + ".key"), as_string(member(aff, "value", w), w + ".value")}};
+  }
+  check_pod(p.pod);
+  const json& node = member(j, "node", where);
+  if (!node.is_null()) p.node = as_string(node, where + ".node");
+  return p;
+}
+
+std::int64_t wall_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+Playground::Playground(ClusterConfig base, StrategyConfig strategy) : base_(std::move(base)) {
+  clear_locked();
+  rebuild_scheduler(std::move(strategy));
+  for (std::uint32_t t = 0; t < base_.node_types.size(); ++t) {
+    for (std::uint32_t i = 0; i < base_.node_types[t].initial_count; ++i) {
+      state_->add_node(t, 0);
+      node_meta_.push_back({Origin::Local, base_.node_types[t].hourly_cost_cents});
+    }
+  }
+}
+
+void Playground::clear_locked() {
+  state_ = std::make_unique<ClusterState>(base_.node_types);
+  node_meta_.clear();
+  pod_meta_.clear();
+  if (sched_) rebuild_scheduler(strategy_);  // the new state needs a new search and scheduler
+}
+
+void Playground::rebuild_scheduler(StrategyConfig strategy) {
+  std::unique_ptr<NodeSearch> search;
+  try {
+    search = make_node_search(strategy.search, *state_);
+  } catch (const std::invalid_argument& e) {
+    fail(e.what());
+  }
+  auto sched = std::make_unique<Scheduler>(*state_, strategy, *search);
+  state_->set_node_listener([s = search.get()](NodeId n) { s->update(n); });
+  sched_ = std::move(sched);  // the old scheduler goes first: it points at the old search
+  search_ = std::move(search);
+  strategy_ = std::move(strategy);
+}
+
+std::optional<NodeId> Playground::alive_node(const std::string& name) const {
+  for (NodeId n = 0; n < state_->node_count(); ++n) {
+    if (state_->node(n).alive && state_->node(n).name == name) return n;
+  }
+  return std::nullopt;
+}
+
+NodeId Playground::require_local_node(const std::string& name) const {
+  const auto id = alive_node(name);
+  if (!id) fail("node '" + name + "' not found");
+  if (node_meta_[*id].origin == Origin::Live) fail("node '" + name + "' is live; it is read-only");
+  return *id;
+}
+
+PodId Playground::require_pod(PodId id) const {
+  if (id >= state_->pod_count() || state_->pod(id).state == PodState::Succeeded) fail("pod " + std::to_string(id) + " not found");
+  return id;
+}
+
+NodeId Playground::add_node_locked(const NodeSpec& spec, std::optional<std::int64_t> price) {
+  check_spec(spec);
+  check_price(price);
+  if (alive_node(spec.name)) fail("node '" + spec.name + "' already exists");
+  const NodeId id = state_->add_node(spec, 0);
+  node_meta_.push_back({Origin::Local, price});
+  return id;
+}
+
+PodId Playground::add_pod_locked(Pod pod, std::string name) {
+  check_pod(pod);
+  // Playground pods run until deleted: drop any trace-style timing and runtime state.
+  pod.arrival_ms = 0;
+  pod.duration_ms = 0;
+  pod.state = PodState::Pending;
+  pod.node.reset();
+  pod.generation = 0;
+  pod.first_bind_ms.reset();
+  const PodId id = state_->add_pod(std::move(pod));
+  pod_meta_.push_back({Origin::Local, std::move(name), {}});
+  return id;
+}
+
+std::uint64_t Playground::version() const {
+  std::lock_guard lock(mu_);
+  return version_;
+}
+
+json Playground::state_json() const {
+  std::lock_guard lock(mu_);
+  json nodes = json::array();
+  for (NodeId n = 0; n < state_->node_count(); ++n) {
+    const Node& node = state_->node(n);
+    if (!node.alive) continue;
+    json j = node_common_json(node, node_meta_[n].price);
+    j["id"] = n;
+    j["origin"] = origin_name(node_meta_[n].origin);
+    j["allocated"] = resources_json(node.allocated);
+    nodes.push_back(std::move(j));
+  }
+  json pods = json::array();
+  for (PodId p = 0; p < state_->pod_count(); ++p) {
+    const Pod& pod = state_->pod(p);
+    if (pod.state == PodState::Succeeded) continue;
+    json j = pod_common_json(pod, pod_meta_[p].name, *state_);
+    j["id"] = p;
+    j["origin"] = origin_name(pod_meta_[p].origin);
+    j["state"] = pod.state == PodState::Running ? "running" : "pending";
+    pods.push_back(std::move(j));
+  }
+  json types = json::array();
+  for (const NodeType& t : base_.node_types) {
+    types.push_back({{"name", t.name}, {"allocatable", resources_json(t.allocatable)}, {"hourly_cost_cents", t.hourly_cost_cents}});
+  }
+  return {{"version", version_}, {"strategy", strategy_json(strategy_)}, {"node_types", std::move(types)}, {"nodes", std::move(nodes)}, {"pods", std::move(pods)}};
+}
+
+NodeId Playground::add_local_node(const NodeSpec& spec, std::optional<std::int64_t> hourly_cost_cents) {
+  std::lock_guard lock(mu_);
+  const NodeId id = add_node_locked(spec, hourly_cost_cents);
+  ++version_;
+  return id;
+}
+
+NodeId Playground::add_local_node_of_type(const std::string& type_name) {
+  std::lock_guard lock(mu_);
+  const auto it = std::find_if(base_.node_types.begin(), base_.node_types.end(), [&](const NodeType& t) { return t.name == type_name; });
+  if (it == base_.node_types.end()) fail("unknown node type '" + type_name + "'");
+  // ClusterState names the node "<type>-<id>" and does not check for a clash.
+  const std::string name = type_name + "-" + std::to_string(state_->node_count());
+  if (alive_node(name)) fail("node '" + name + "' already exists");
+  const NodeId id = state_->add_node(static_cast<std::uint32_t>(it - base_.node_types.begin()), 0);
+  node_meta_.push_back({Origin::Local, it->hourly_cost_cents});
+  ++version_;
+  return id;
+}
+
+void Playground::remove_local_node(const std::string& name) {
+  std::lock_guard lock(mu_);
+  state_->fail_node(require_local_node(name), 0);  // its pods go back to pending
+  ++version_;
+}
+
+void Playground::set_node_price(const std::string& name, std::optional<std::int64_t> cents) {
+  std::lock_guard lock(mu_);
+  const NodeId id = require_local_node(name);
+  check_price(cents);
+  node_meta_[id].price = cents;
+  ++version_;
+}
+
+PodId Playground::add_local_pod(Pod pod, std::string name) {
+  std::lock_guard lock(mu_);
+  const PodId id = add_pod_locked(std::move(pod), std::move(name));
+  ++version_;
+  return id;
+}
+
+void Playground::remove_local_pod(PodId id) {
+  std::lock_guard lock(mu_);
+  require_pod(id);
+  if (pod_meta_[id].origin == Origin::Live) fail("pod " + std::to_string(id) + " is live; it is read-only");
+  state_->retire(id);
+  ++version_;
+}
+
+Explanation Playground::explain(PodId id) const {
+  std::lock_guard lock(mu_);
+  require_pod(id);
+  if (state_->pod(id).state != PodState::Pending) fail("pod " + std::to_string(id) + " is already running");
+  return sched_->explain(id);
+}
+
+Explanation Playground::schedule(PodId id) {
+  std::lock_guard lock(mu_);
+  require_pod(id);
+  if (state_->pod(id).state != PodState::Pending) fail("pod " + std::to_string(id) + " is already running");
+  Explanation ex = sched_->explain(id);  // the decision schedule_one would make, and the record of it
+  if (ex.chosen) {
+    if (ex.preemption) {
+      for (PodId victim : ex.preemption->victims) state_->unbind(victim);
+    }
+    state_->bind(id, *ex.chosen, 0);
+  }
+  std::deque<Attempt>& hist = pod_meta_[id].history;
+  hist.push_back({wall_ms(), strategy_.name, ex});
+  if (hist.size() > kMaxHistory) hist.pop_front();
+  ++version_;
+  return ex;
+}
+
+std::vector<Attempt> Playground::history(PodId id) const {
+  std::lock_guard lock(mu_);
+  require_pod(id);
+  const auto& h = pod_meta_[id].history;
+  return {h.begin(), h.end()};
+}
+
+void Playground::set_strategy(StrategyConfig strategy) {
+  std::lock_guard lock(mu_);
+  rebuild_scheduler(std::move(strategy));
+  ++version_;
+}
+
+void Playground::reset_local() {
+  std::lock_guard lock(mu_);
+  for (PodId p = 0; p < state_->pod_count(); ++p) {
+    if (state_->pod(p).state != PodState::Succeeded && pod_meta_[p].origin == Origin::Local) state_->retire(p);
+  }
+  for (NodeId n = 0; n < state_->node_count(); ++n) {
+    if (state_->node(n).alive && node_meta_[n].origin == Origin::Local) state_->fail_node(n, 0);
+  }
+  ++version_;
+}
+
+json Playground::export_snapshot() const {
+  std::lock_guard lock(mu_);
+  json nodes = json::array();
+  for (NodeId n = 0; n < state_->node_count(); ++n) {
+    if (state_->node(n).alive) nodes.push_back(node_common_json(state_->node(n), node_meta_[n].price));
+  }
+  json pods = json::array();
+  for (PodId p = 0; p < state_->pod_count(); ++p) {
+    if (state_->pod(p).state != PodState::Succeeded) pods.push_back(pod_common_json(state_->pod(p), pod_meta_[p].name, *state_));
+  }
+  return {{"format_version", kSnapshotFormat}, {"strategy", strategy_json(strategy_)}, {"nodes", std::move(nodes)}, {"pods", std::move(pods)}};
+}
+
+void Playground::import_snapshot(const json& snapshot) {
+  std::lock_guard lock(mu_);
+  // Parse and check everything first; the live state is touched only once nothing can fail.
+  StrategyConfig strategy;
+  std::vector<NodeIn> nodes;
+  std::vector<PodIn> pods;
+  try {
+    if (as_int(member(snapshot, "format_version", "snapshot"), "format_version", 0, INT32_MAX) != kSnapshotFormat)
+      fail("unsupported snapshot format_version (expected " + std::to_string(kSnapshotFormat) + ")");
+    const json& s = member(snapshot, "strategy", "snapshot");
+    if (!s.is_object()) fail("snapshot strategy must be an object");
+    strategy = parse_strategy_config(s.dump(), "snapshot strategy");
+    const json& jn = member(snapshot, "nodes", "snapshot");
+    const json& jp = member(snapshot, "pods", "snapshot");
+    if (!jn.is_array() || !jp.is_array()) fail("snapshot nodes and pods must be arrays");
+
+    std::unordered_map<std::string, std::size_t> index;
+    for (const json& e : jn) {
+      NodeIn n = parse_node(e);
+      if (!index.emplace(n.spec.name, nodes.size()).second) fail("duplicate node name '" + n.spec.name + "'");
+      nodes.push_back(std::move(n));
+    }
+    std::vector<Resources> used(nodes.size());
+    for (const json& e : jp) {
+      PodIn p = parse_pod(e);
+      if (p.node) {
+        const auto it = index.find(*p.node);
+        if (it == index.end()) fail("pod '" + p.name + "' is bound to unknown node '" + *p.node + "'");
+        used[it->second] += p.pod.requests;
+        if (!fits_in(used[it->second], nodes[it->second].spec.allocatable)) fail("pod '" + p.name + "' does not fit on node '" + *p.node + "'");
+      }
+      pods.push_back(std::move(p));
+    }
+  } catch (const json::exception& e) {
+    fail(std::string("bad snapshot: ") + e.what());
+  }
+
+  clear_locked();
+  rebuild_scheduler(std::move(strategy));
+  for (const NodeIn& n : nodes) add_node_locked(n.spec, n.price);
+  for (PodIn& p : pods) {
+    const PodId id = add_pod_locked(p.pod, p.name);
+    if (p.node) state_->bind(id, *alive_node(*p.node), 0);
+  }
+  ++version_;
+}
+
+void Playground::import_kubectl(const json& list) {
+  std::lock_guard lock(mu_);
+  KubeList kl;
+  try {
+    kl = map_list(list);
+  } catch (const json::exception& e) {
+    fail(std::string("bad kubectl list: ") + e.what());
+  }
+  std::set<std::string> names;
+  for (const KubeNode& n : kl.nodes) {
+    check_spec(n.spec);
+    if (alive_node(n.spec.name) || !names.insert(n.spec.name).second) fail("node '" + n.spec.name + "' already exists");
+  }
+  std::vector<const KubePod*> pods;
+  for (const KubePod& p : kl.pods) {
+    if (p.phase == "Succeeded" || p.phase == "Failed") continue;  // they hold no resources
+    check_pod(p.pod);
+    pods.push_back(&p);
+  }
+
+  for (const KubeNode& n : kl.nodes) add_node_locked(n.spec, std::nullopt);
+  for (const KubePod* p : pods) {
+    const PodId id = add_pod_locked(p->pod, p->ns.empty() ? p->name : p->ns + "/" + p->name);
+    if (!p->node_name) continue;
+    const auto node = alive_node(*p->node_name);
+    // A pod that does not fit (or whose node is unknown) stays pending.
+    if (node && fits_in(state_->pod(id).requests, state_->free(*node))) state_->bind(id, *node, 0);
+  }
+  ++version_;
+}
+
+}  // namespace ksim
