@@ -27,6 +27,7 @@ struct NodeExplanation {
   std::vector<FilterResult> filters;  // always all five, kube-scheduler order
   bool feasible = false;
   bool scored = false;                // false when skipped by sample_percent or placement isn't kube-default
+  bool sampled_out = false;           // kube-default, feasible, and skipped by sample_percent
   std::vector<ScoreResult> scores;    // kube-default and scored only
   std::int64_t total = 0;
   std::string placement_note;         // first-fit / best-fit reason, else empty

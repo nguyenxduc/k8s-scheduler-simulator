@@ -178,6 +178,7 @@ json predictions_json(const std::vector<Prediction>& ps) {
   json out = json::array();
   for (const Prediction& p : ps) {
     out.push_back({{"pod_uid", p.pod_uid},
+                   {"pod_name", p.pod_name},
                    {"predicted_node", p.predicted_node.empty() ? json(nullptr) : json(p.predicted_node)},
                    {"predicted_score", p.predicted_score},
                    {"real_node", opt(p.real_node)},
@@ -216,6 +217,7 @@ json explanation_json(const Explanation& ex, const Names& names) {
                      {"filters", std::move(filters)},
                      {"feasible", n.feasible},
                      {"scored", n.scored},
+                     {"sampled_out", n.sampled_out},
                      {"scores", std::move(scores)},
                      {"total", n.total},
                      {"placement_note", n.placement_note}});

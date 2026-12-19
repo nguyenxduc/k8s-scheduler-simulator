@@ -478,6 +478,49 @@ TEST(ServerTest, ConcurrentReadsDuringSync) {
   for (const auto& req : api.log()) EXPECT_EQ(req.method, "GET") << req.target;
 }
 
+TEST(ServerTest, PredictionsCarryPodName) {
+  FakeKubeApi api;
+  json pending = kube_pod("p1", "web-1", "");
+  pending["spec"].erase("nodeName");
+  pending["status"]["phase"] = "Pending";
+  api.set_list("nodes", {kube_node("n0", "live-0")}, "1");
+  api.set_list("pods", {pending}, "1");
+  Running s;
+  s.post("/api/sync/start", {{"proxy_url", api.url()}});
+  ASSERT_TRUE(eventually([&] { return s.get("/api/state")["predictions"].size() == 1u; }));
+  const json p = s.get("/api/state")["predictions"][0];
+  EXPECT_EQ(p["pod_uid"], "p1");
+  ASSERT_TRUE(p.contains("pod_name")) << p;
+  EXPECT_EQ(p["pod_name"], "default/web-1");
+  EXPECT_EQ(p["predicted_node"], "live-0");
+  s.post("/api/sync/stop", json::object());
+}
+
+TEST(ServerTest, ExplainMarksSampledOutNodes) {
+  Running s;  // 25 nodes from cluster.json; 80 more makes 105, above the sampling floor of 100
+  for (int i = 0; i < 80; ++i) s.post("/api/nodes", {{"type", "small"}});
+  json strategy = s.get("/api/state")["strategy"];
+  strategy["sample_percent"] = 50;
+  s.put("/api/strategy", strategy.dump());
+  const json pod = s.post("/api/pods", {{"name", "tiny"}, {"cpu_m", 100}, {"mem_mib", 64}});
+  const json ex = s.post("/api/pods/" + std::to_string(pod["id"].get<std::uint32_t>()) + "/explain", json::object());
+  ASSERT_EQ(ex["nodes"].size(), 105u);
+  std::size_t sampled_out = 0;
+  for (const json& n : ex["nodes"]) {
+    ASSERT_TRUE(n.contains("sampled_out") && n["sampled_out"].is_boolean()) << n["name"];
+    const bool expected = n["feasible"].get<bool>() && !n["scored"].get<bool>();
+    EXPECT_EQ(n["sampled_out"].get<bool>(), expected) << n["name"];
+    if (n["sampled_out"].get<bool>()) ++sampled_out;
+  }
+  EXPECT_EQ(sampled_out, 5u);  // the limit is max(100, 105 * 50%) = 100 scored nodes
+
+  // first-fit never scores, but nothing was sampled out
+  strategy["placement"] = "first-fit";
+  s.put("/api/strategy", strategy.dump());
+  const json ff = s.post("/api/pods/" + std::to_string(pod["id"].get<std::uint32_t>()) + "/explain", json::object());
+  for (const json& n : ff["nodes"]) EXPECT_EQ(n.value("sampled_out", true), false) << n["name"];
+}
+
 TEST(ServerTest, KubeProxyFlagStartsSync) {
   FakeKubeApi api;
   api.set_list("nodes", {kube_node("n0", "live-0")}, "1");

@@ -248,6 +248,7 @@ Explanation Scheduler::explain(PodId pod_id) const {
             ne.total += r.raw * r.weight;
           }
         } else {
+          ne.sampled_out = true;
           ne.placement_note = "not scored: sample_percent limit reached";
         }
       } else if (config_.placement == "best-fit") {

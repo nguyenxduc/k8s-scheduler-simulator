@@ -678,6 +678,7 @@ void Playground::predict(const std::string& uid) {
   ScoredNodes s = mirror_sched_->feasible_totals(pod);  // explain() without its strings: bursts are large
   PredictionRecord r;
   r.p.pod_uid = uid;
+  r.p.pod_name = pod_meta_[live_pods_.at(uid).main].name;
   r.scored = std::move(s.totals);  // ascending node id
   if (s.chosen) {
     r.p.predicted_score = total_on(r.scored, *s.chosen).value_or(0);

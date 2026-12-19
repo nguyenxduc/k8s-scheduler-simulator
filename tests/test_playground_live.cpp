@@ -217,6 +217,7 @@ TEST(PlaygroundLiveTest, BurstPredictionsSpread) {
     EXPECT_FALSE(p.real_node.has_value());
   }
   EXPECT_EQ(nodes, (std::set<std::string>{"n1", "n2", "n3"}));
+  for (const char* p : {"p1", "p2", "p3"}) EXPECT_EQ(prediction_of(pg, p).pod_name, std::string("default/") + p);  // the UI's display name
   // Predictions live in the mirror only: the playground pods stay pending.
   EXPECT_EQ(pod_named(pg, "default/p1")["state"], "pending");
   EXPECT_TRUE(pod_named(pg, "default/p1")["waiting_for_node"].is_null());

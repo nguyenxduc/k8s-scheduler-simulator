@@ -35,6 +35,7 @@ struct Attempt {
 // seen Pending, against the node the real scheduler chose.
 struct Prediction {
   std::string pod_uid;
+  std::string pod_name;        // "namespace/name" when the prediction was made, for display
   std::string predicted_node;  // empty when ksim found no feasible node
   std::int64_t predicted_score = 0;
   std::optional<std::string> real_node;

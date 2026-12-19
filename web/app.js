@@ -147,7 +147,7 @@ function renderStatus(s) {
     return;
   }
   const rows = dis.slice(0, 500).map((p) => el("tr", null,
-    el("td", null, p.pod_uid),
+    el("td", { title: "UID " + p.pod_uid }, p.pod_name || p.pod_uid),
     el("td", null, p.predicted_node === null ? "(no feasible node)" : p.predicted_node),
     el("td", { className: "num" }, p.predicted_score),
     el("td", null, p.real_node),
@@ -155,7 +155,7 @@ function renderStatus(s) {
     el("td", null, p.real_node_score === p.predicted_score ? "tie" : "")));
   box.replaceChildren(el("table", null,
     el("thead", null, el("tr", null,
-      el("th", { scope: "col" }, "Pod UID"), el("th", { scope: "col" }, "ksim node"),
+      el("th", { scope: "col" }, "Pod"), el("th", { scope: "col" }, "ksim node"),
       el("th", { scope: "col", className: "num" }, "ksim score"), el("th", { scope: "col" }, "Real node"),
       el("th", { scope: "col", className: "num" }, "ksim score of real node"), el("th", { scope: "col" }, "Tie"))),
     el("tbody", null, rows)));

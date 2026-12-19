@@ -33,15 +33,19 @@ const fmtRes = (r) => `${r.cpu_m}m / ${r.mem_mib}Mi`;
 const badge = (text, kind, title) => el("span", { className: "badge " + kind, title }, text);
 const originBadge = (o) => badge(o, o, o === "live" ? "From the real cluster; read-only" : "Made here; editable");
 
-// Re-rendering a table every poll must not steal focus or drop typing: remember the focused
-// element by its data-key and put focus back on its replacement.
+// Re-rendering a table every poll (always, while sync runs) must not steal focus or move the
+// caret: remember the focused element by its data-key, then restore focus and selection.
 function keepFocus(fn) {
   const a = document.activeElement;
   const key = a && a.dataset ? a.dataset.key : undefined;
+  const sel = a && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd, a.selectionDirection] : null;
   fn();
   if (key) {
     const again = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
-    if (again) again.focus();
+    if (again) {
+      again.focus();
+      if (sel && typeof again.setSelectionRange === "function") again.setSelectionRange(...sel);
+    }
   }
 }
 
@@ -72,7 +76,8 @@ function renderNodes(s) {
     const over = n.allocated.cpu_m > n.allocatable.cpu_m || n.allocated.mem_mib > n.allocatable.mem_mib;
     const draft = priceDrafts.has(n.name) ? priceDrafts.get(n.name) : (n.hourly_cost_cents === null ? "" : String(n.hourly_cost_cents));
     const priceInput = el("input", {
-      type: "number", min: "0", value: draft, placeholder: "unpriced", name: "price-" + n.name,
+      // text, not number: number inputs expose no caret position, and keepFocus must restore it
+      type: "text", inputMode: "numeric", pattern: "[0-9]*", value: draft, placeholder: "unpriced", name: "price-" + n.name,
       "aria-label": `Price of ${n.name} in cents per hour`, "data-key": "price:" + n.name,
       oninput: (e) => priceDrafts.set(n.name, e.target.value),
     });
@@ -110,7 +115,7 @@ function renderNodeTypes(s) {
   if (key === lastTypes) return;
   lastTypes = key;
   $("sel-node-type").replaceChildren(...s.node_types.map((t) =>
-    el("option", { value: t.name }, `${t.name} (${fmtRes(t.allocatable)}, ${t.hourly_cost_cents}¢/h)`)));
+    el("option", { value: t.name }, `${t.name} (${fmtRes(t.allocatable)}, ${t.hourly_cost_cents === null || t.hourly_cost_cents === undefined ? "unpriced" : t.hourly_cost_cents + "¢/h"})`)));
 }
 
 // ---- pods ----
@@ -183,7 +188,7 @@ function renderExplanation(box, ex, title) {
 
   const rows = ex.nodes.map((n) => {
     const chosen = ex.chosen === n.node;
-    const skipped = n.feasible && !n.scored && n.placement_note.startsWith("not scored");
+    const skipped = n.sampled_out;
     const byName = new Map(n.filters.map((f) => [f.plugin, f]));
     const scores = new Map(n.scores.map((sc) => [sc.plugin, sc]));
     const noteText = [chosen ? (ex.preemption ? "chosen after preemption" : "chosen") : "", skipped ? "skipped by sampling" : "",
