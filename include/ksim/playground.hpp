@@ -3,6 +3,7 @@
 #include "ksim/cluster_state.hpp"
 #include "ksim/config.hpp"
 #include "ksim/explain.hpp"
+#include "ksim/kube_mapping.hpp"
 #include "ksim/node_search.hpp"
 #include "ksim/scheduler.hpp"
 
@@ -13,7 +14,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ksim {
@@ -25,6 +29,22 @@ struct Attempt {
   std::int64_t wall_ms = 0;  // wall clock, ms since the Unix epoch
   std::string strategy;
   Explanation explanation;   // exactly what was applied
+};
+
+// What ksim (kube-default, default weights, live objects only) predicted for a live pod first
+// seen Pending, against the node the real scheduler chose.
+struct Prediction {
+  std::string pod_uid;
+  std::string predicted_node;  // empty when ksim found no feasible node
+  std::int64_t predicted_score = 0;
+  std::optional<std::string> real_node;
+  std::optional<std::int64_t> real_node_score;  // ksim's score for real_node at prediction time; nullopt if infeasible or unscored
+};
+
+struct Agreement {
+  std::size_t decided = 0;  // predictions with a real node
+  std::size_t exact = 0;    // real node == predicted node
+  std::size_t tie = 0;      // real node's ksim score == predicted score
 };
 
 // The interactive cluster behind the web UI. Pods have no duration: they run until deleted,
@@ -54,21 +74,55 @@ class Playground {
 
   // Running pods stay where they are; only later decisions use the new strategy.
   void set_strategy(StrategyConfig strategy);
-  void reset_local();  // retire local pods, remove local nodes
+  void reset_local();  // retire local pods, remove local nodes; live objects stay
 
   nlohmann::json export_snapshot() const;
   void import_snapshot(const nlohmann::json& snapshot);  // replaces everything; atomic
   void import_kubectl(const nlohmann::json& list);       // adds to what is there; atomic
 
+  // Live objects, fed by KubeSync. Identity is the Kubernetes uid. Sync wins: live nodes may be
+  // over-committed (live pods are force-bound), local pods give way newest first, a live node
+  // takes over the name of a local node. Each call takes the lock and bumps version.
+  void live_upsert_node(const KubeNode& node);
+  void live_delete_node(const std::string& uid);  // unknown uid: no-op
+  void live_upsert_pod(const KubePod& pod);       // Succeeded/Failed phase -> delete
+  void live_delete_pod(const std::string& uid);   // unknown uid: no-op
+  // Relist: reconciles nodes AND pods by uid (a uid missing from the list is deleted).
+  // Pods first seen Pending are predicted in list order.
+  void live_replace_all(const KubeList& list);
+  void live_clear();  // on sync stop: drops every live object and prediction
+
+  std::vector<Prediction> predictions() const;  // sorted by pod uid
+  Agreement agreement() const;
+  void set_sync_connected(bool connected);  // import_snapshot refuses while true
+
+  // nullopt when both the playground state and the live mirror are consistent.
+  std::optional<std::string> check_invariants() const;
+
  private:
   struct NodeMeta {
     Origin origin = Origin::Local;
     std::optional<std::int64_t> price;
+    std::string uid;  // live only
   };
   struct PodMeta {
     Origin origin = Origin::Local;
     std::string name;
     std::deque<Attempt> history;
+    std::string uid;  // live only
+  };
+  struct LiveNode {
+    NodeId main = 0;    // in state_
+    NodeId mirror = 0;  // in mirror_
+  };
+  struct LivePod {
+    PodId main = 0;
+    PodId mirror = 0;
+    std::optional<std::string> node_name;  // the real binding
+  };
+  struct PredictionRecord {
+    Prediction p;
+    std::vector<std::pair<NodeId, std::int64_t>> scored;  // mirror node -> total, ascending; dropped once decided
   };
 
   void rebuild_scheduler(StrategyConfig strategy);
@@ -78,6 +132,19 @@ class Playground {
   NodeId add_node_locked(const NodeSpec& spec, std::optional<std::int64_t> price);
   PodId add_pod_locked(Pod pod, std::string name);
   void clear_locked();  // forget everything; keeps strategy and base
+  void reset_mirror();
+  NodeId track_node(NodeId id, NodeMeta meta);
+  std::vector<PodId> drop_node(NodeId id);  // fail_node + name index; returns the released pods
+  void make_room(NodeId node, Resources need);  // unbind local pods, newest first, until need fits
+  void upsert_node_locked(const KubeNode& kn);
+  void remove_live_node(const std::string& uid);
+  void upsert_pod_locked(const KubePod& kp);
+  void remove_live_pod(const std::string& uid);
+  LivePod new_live_pod(const std::string& uid, const KubePod& kp);  // pending pod in both states
+  void unwait(const std::string& uid, const LivePod& lp);
+  void place_live_pod(const std::string& uid);  // bind to its real node in both states, or wait for it
+  void predict(const std::string& uid);
+  void record_real_node(const std::string& uid, const std::string& node);
 
   mutable std::mutex mu_;
   ClusterConfig base_;
@@ -87,7 +154,19 @@ class Playground {
   std::unique_ptr<Scheduler> sched_;
   std::vector<NodeMeta> node_meta_;  // indexed by NodeId
   std::vector<PodMeta> pod_meta_;    // indexed by PodId
+  std::unordered_map<std::string, NodeId> node_by_name_;  // alive nodes of state_
   std::uint64_t version_ = 0;
+
+  // Live objects only, for predictions (spec rule 1).
+  std::unique_ptr<ClusterState> mirror_;
+  std::unique_ptr<NodeSearch> mirror_search_;
+  std::unique_ptr<Scheduler> mirror_sched_;
+  std::unordered_map<std::string, NodeId> mirror_by_name_;  // alive nodes of mirror_
+  std::unordered_map<std::string, LiveNode> live_nodes_;    // by uid
+  std::unordered_map<std::string, LivePod> live_pods_;      // by uid
+  std::unordered_map<std::string, std::set<std::string>> waiting_;  // node name -> uids of live pods naming it
+  std::unordered_map<std::string, PredictionRecord> predictions_;  // by pod uid
+  bool sync_connected_ = false;
 };
 
 }  // namespace ksim

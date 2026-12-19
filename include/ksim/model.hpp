@@ -17,6 +17,8 @@ enum class PodState { Pending, Running, Succeeded };
 struct AntiAffinity {
   std::string topology_key;  // "hostname" | "zone"
   KeyValue match;
+
+  friend bool operator==(const AntiAffinity&, const AntiAffinity&) = default;
 };
 
 struct Pod {

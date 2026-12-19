@@ -7,6 +7,7 @@
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ksim {
 namespace {
@@ -191,6 +192,12 @@ PodIn parse_pod(const json& j) {
   return p;
 }
 
+// Fields a live pod update can change that matter to scheduling.
+bool same_spec(const Pod& a, const Pod& b) {
+  return a.requests == b.requests && a.priority == b.priority && a.labels == b.labels && a.node_selector == b.node_selector &&
+         a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
+}
+
 std::int64_t wall_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -200,10 +207,10 @@ std::int64_t wall_ms() {
 Playground::Playground(ClusterConfig base, StrategyConfig strategy) : base_(std::move(base)) {
   clear_locked();
   rebuild_scheduler(std::move(strategy));
+  reset_mirror();
   for (std::uint32_t t = 0; t < base_.node_types.size(); ++t) {
     for (std::uint32_t i = 0; i < base_.node_types[t].initial_count; ++i) {
-      state_->add_node(t, 0);
-      node_meta_.push_back({Origin::Local, base_.node_types[t].hourly_cost_cents});
+      track_node(state_->add_node(t, 0), {Origin::Local, base_.node_types[t].hourly_cost_cents, {}});
     }
   }
 }
@@ -212,6 +219,7 @@ void Playground::clear_locked() {
   state_ = std::make_unique<ClusterState>(base_.node_types);
   node_meta_.clear();
   pod_meta_.clear();
+  node_by_name_.clear();
   if (sched_) rebuild_scheduler(strategy_);  // the new state needs a new search and scheduler
 }
 
@@ -229,11 +237,45 @@ void Playground::rebuild_scheduler(StrategyConfig strategy) {
   strategy_ = std::move(strategy);
 }
 
+void Playground::reset_mirror() {
+  StrategyConfig s;  // kube-default with default weights, whatever the playground strategy is
+  s.name = "kube-default";
+  s.preemption = "none";  // every mirror pod is live, and live pods are never victims
+  mirror_sched_.reset();
+  mirror_search_.reset();
+  mirror_ = std::make_unique<ClusterState>(std::vector<NodeType>{});
+  mirror_search_ = make_node_search(s.search, *mirror_);
+  mirror_->set_node_listener([x = mirror_search_.get()](NodeId n) { x->update(n); });
+  mirror_sched_ = std::make_unique<Scheduler>(*mirror_, s, *mirror_search_);
+  mirror_by_name_.clear();
+}
+
 std::optional<NodeId> Playground::alive_node(const std::string& name) const {
-  for (NodeId n = 0; n < state_->node_count(); ++n) {
-    if (state_->node(n).alive && state_->node(n).name == name) return n;
+  const auto it = node_by_name_.find(name);
+  if (it == node_by_name_.end()) return std::nullopt;
+  return it->second;
+}
+
+NodeId Playground::track_node(NodeId id, NodeMeta meta) {
+  node_meta_.push_back(std::move(meta));
+  node_by_name_[state_->node(id).name] = id;
+  return id;
+}
+
+std::vector<PodId> Playground::drop_node(NodeId id) {
+  node_by_name_.erase(state_->node(id).name);
+  return state_->fail_node(id, 0);
+}
+
+void Playground::make_room(NodeId node, Resources need) {
+  while (!fits_in(need, state_->free(node))) {
+    std::optional<PodId> newest;
+    for (PodId p : state_->node(node).pods) {
+      if (pod_meta_[p].origin == Origin::Local && (!newest || p > *newest)) newest = p;
+    }
+    if (!newest) return;  // only live pods left: sync wins and the node stays over-committed
+    state_->unbind(*newest);
   }
-  return std::nullopt;
 }
 
 NodeId Playground::require_local_node(const std::string& name) const {
@@ -252,9 +294,7 @@ NodeId Playground::add_node_locked(const NodeSpec& spec, std::optional<std::int6
   check_spec(spec);
   check_price(price);
   if (alive_node(spec.name)) fail("node '" + spec.name + "' already exists");
-  const NodeId id = state_->add_node(spec, 0);
-  node_meta_.push_back({Origin::Local, price});
-  return id;
+  return track_node(state_->add_node(spec, 0), {Origin::Local, price, {}});
 }
 
 PodId Playground::add_pod_locked(Pod pod, std::string name) {
@@ -267,7 +307,7 @@ PodId Playground::add_pod_locked(Pod pod, std::string name) {
   pod.generation = 0;
   pod.first_bind_ms.reset();
   const PodId id = state_->add_pod(std::move(pod));
-  pod_meta_.push_back({Origin::Local, std::move(name), {}});
+  pod_meta_.push_back({Origin::Local, std::move(name), {}, {}});
   return id;
 }
 
@@ -296,6 +336,12 @@ json Playground::state_json() const {
     j["id"] = p;
     j["origin"] = origin_name(pod_meta_[p].origin);
     j["state"] = pod.state == PodState::Running ? "running" : "pending";
+    json waiting = nullptr;  // a live pod bound to a node ksim has not seen
+    if (pod_meta_[p].origin == Origin::Live && pod.state == PodState::Pending) {
+      const auto& node_name = live_pods_.at(pod_meta_[p].uid).node_name;
+      if (node_name) waiting = *node_name;
+    }
+    j["waiting_for_node"] = std::move(waiting);
     pods.push_back(std::move(j));
   }
   json types = json::array();
@@ -319,15 +365,14 @@ NodeId Playground::add_local_node_of_type(const std::string& type_name) {
   // ClusterState names the node "<type>-<id>" and does not check for a clash.
   const std::string name = type_name + "-" + std::to_string(state_->node_count());
   if (alive_node(name)) fail("node '" + name + "' already exists");
-  const NodeId id = state_->add_node(static_cast<std::uint32_t>(it - base_.node_types.begin()), 0);
-  node_meta_.push_back({Origin::Local, it->hourly_cost_cents});
+  const NodeId id = track_node(state_->add_node(static_cast<std::uint32_t>(it - base_.node_types.begin()), 0), {Origin::Local, it->hourly_cost_cents, {}});
   ++version_;
   return id;
 }
 
 void Playground::remove_local_node(const std::string& name) {
   std::lock_guard lock(mu_);
-  state_->fail_node(require_local_node(name), 0);  // its pods go back to pending
+  drop_node(require_local_node(name));  // its pods go back to pending
   ++version_;
 }
 
@@ -367,6 +412,7 @@ Explanation Playground::explain(PodId id) const {
 Explanation Playground::schedule(PodId id) {
   std::lock_guard lock(mu_);
   require_pod(id);
+  if (pod_meta_[id].origin == Origin::Live) fail("pod " + std::to_string(id) + " is live; only the real scheduler binds it");
   if (state_->pod(id).state != PodState::Pending) fail("pod " + std::to_string(id) + " is already running");
   Explanation ex = sched_->explain(id);  // the decision schedule_one would make, and the record of it
   if (ex.chosen) {
@@ -401,7 +447,7 @@ void Playground::reset_local() {
     if (state_->pod(p).state != PodState::Succeeded && pod_meta_[p].origin == Origin::Local) state_->retire(p);
   }
   for (NodeId n = 0; n < state_->node_count(); ++n) {
-    if (state_->node(n).alive && node_meta_[n].origin == Origin::Local) state_->fail_node(n, 0);
+    if (state_->node(n).alive && node_meta_[n].origin == Origin::Local) drop_node(n);
   }
   ++version_;
 }
@@ -421,6 +467,9 @@ json Playground::export_snapshot() const {
 
 void Playground::import_snapshot(const json& snapshot) {
   std::lock_guard lock(mu_);
+  // Import swaps in a fresh state; refusing beats losing live objects or colliding with their names.
+  if (sync_connected_) fail("sync is connected; disconnect it before importing a snapshot");
+  if (!live_nodes_.empty() || !live_pods_.empty()) fail("disconnect sync and clear live objects first");
   // Parse and check everything first; the live state is touched only once nothing can fail.
   StrategyConfig strategy;
   std::vector<NodeIn> nodes;
@@ -495,6 +544,252 @@ void Playground::import_kubectl(const json& list) {
     if (node && fits_in(state_->pod(id).requests, state_->free(*node))) state_->bind(id, *node, 0);
   }
   ++version_;
+}
+
+// ---- live objects ----
+
+void Playground::upsert_node_locked(const KubeNode& kn) {
+  NodeSpec spec = kn.spec;
+  spec.allow_overcommit = true;  // live pods are force-bound; never turned off again
+  if (const auto it = live_nodes_.find(kn.uid); it != live_nodes_.end()) {
+    if (state_->node(it->second.main).name == spec.name) {
+      state_->update_node(it->second.main, spec);
+      mirror_->update_node(it->second.mirror, spec);
+      make_room(it->second.main, {});  // a shrunk node sheds local pods until it fits
+      return;
+    }
+    remove_live_node(kn.uid);  // renamed: delete + add
+  }
+  if (const auto taken = alive_node(spec.name)) {  // sync wins the name
+    if (node_meta_[*taken].origin == Origin::Live) {
+      remove_live_node(node_meta_[*taken].uid);
+    } else {
+      drop_node(*taken);  // its local pods go back to pending
+    }
+  }
+  const NodeId main = track_node(state_->add_node(spec, 0), {Origin::Live, std::nullopt, kn.uid});
+  const NodeId mirror = mirror_->add_node(spec, 0);
+  mirror_by_name_[spec.name] = mirror;
+  live_nodes_[kn.uid] = {main, mirror};
+  if (const auto w = waiting_.find(spec.name); w != waiting_.end()) {
+    const std::set<std::string> uids = std::move(w->second);
+    waiting_.erase(w);
+    for (const std::string& uid : uids) place_live_pod(uid);
+  }
+}
+
+void Playground::remove_live_node(const std::string& uid) {
+  const auto it = live_nodes_.find(uid);
+  if (it == live_nodes_.end()) return;
+  const LiveNode ln = it->second;
+  live_nodes_.erase(it);
+  const std::string name = state_->node(ln.main).name;
+  for (PodId p : drop_node(ln.main)) {
+    // Kubernetes deletes them too; until sync says so (or the node returns) they wait.
+    if (pod_meta_[p].origin == Origin::Live) waiting_[name].insert(pod_meta_[p].uid);
+  }
+  mirror_by_name_.erase(name);
+  mirror_->fail_node(ln.mirror, 0);
+}
+
+Playground::LivePod Playground::new_live_pod(const std::string& uid, const KubePod& kp) {
+  Pod pod = kp.pod;
+  pod.evictable = false;  // sync would put a victim straight back (spec rule 2)
+  LivePod lp;
+  lp.main = add_pod_locked(std::move(pod), kp.ns.empty() ? kp.name : kp.ns + "/" + kp.name);
+  pod_meta_[lp.main].origin = Origin::Live;
+  pod_meta_[lp.main].uid = uid;
+  lp.mirror = mirror_->add_pod(state_->pod(lp.main));
+  return lp;
+}
+
+void Playground::unwait(const std::string& uid, const LivePod& lp) {
+  if (!lp.node_name) return;
+  const auto w = waiting_.find(*lp.node_name);
+  if (w == waiting_.end()) return;
+  w->second.erase(uid);
+  if (w->second.empty()) waiting_.erase(w);
+}
+
+void Playground::upsert_pod_locked(const KubePod& kp) {
+  if (kp.phase == "Succeeded" || kp.phase == "Failed") return remove_live_pod(kp.uid);  // they hold no resources
+  const auto it = live_pods_.find(kp.uid);
+  if (it == live_pods_.end()) {
+    LivePod lp = new_live_pod(kp.uid, kp);
+    lp.node_name = kp.node_name;
+    live_pods_.emplace(kp.uid, std::move(lp));
+    if (kp.node_name) {
+      place_live_pod(kp.uid);
+    } else {
+      predict(kp.uid);  // once, when first seen Pending (spec rule 1)
+    }
+    return;
+  }
+  LivePod& lp = it->second;
+  const bool same = same_spec(state_->pod(lp.main), kp.pod);
+  if (same && lp.node_name == kp.node_name) return;  // a status-only change
+  unwait(kp.uid, lp);
+  if (same) {
+    if (state_->pod(lp.main).state == PodState::Running) state_->unbind(lp.main);
+    if (mirror_->pod(lp.mirror).state == PodState::Running) mirror_->unbind(lp.mirror);  // a tentative binding gives way
+  } else {
+    // The engine cannot resize a pod in place: replace it (a tentative binding is dropped, not re-predicted).
+    state_->retire(lp.main);
+    mirror_->retire(lp.mirror);
+    const LivePod fresh = new_live_pod(kp.uid, kp);
+    lp.main = fresh.main;
+    lp.mirror = fresh.mirror;
+  }
+  if (kp.node_name && !lp.node_name) record_real_node(kp.uid, *kp.node_name);
+  lp.node_name = kp.node_name;
+  if (lp.node_name) place_live_pod(kp.uid);
+}
+
+void Playground::remove_live_pod(const std::string& uid) {
+  const auto it = live_pods_.find(uid);
+  if (it == live_pods_.end()) return;
+  unwait(uid, it->second);
+  state_->retire(it->second.main);
+  mirror_->retire(it->second.mirror);  // drops a tentative binding too
+  live_pods_.erase(it);
+  const auto p = predictions_.find(uid);
+  if (p != predictions_.end() && !p->second.p.real_node) predictions_.erase(p);  // never decided
+}
+
+void Playground::place_live_pod(const std::string& uid) {
+  const LivePod& lp = live_pods_.at(uid);
+  const std::string& name = *lp.node_name;
+  const auto node = alive_node(name);
+  if (!node || node_meta_[*node].origin != Origin::Live) {
+    waiting_[name].insert(uid);
+    return;
+  }
+  make_room(*node, state_->pod(lp.main).requests);  // local pods give way, newest first
+  state_->bind(lp.main, *node, 0, /*force=*/true);
+  mirror_->bind(lp.mirror, mirror_by_name_.at(name), 0, /*force=*/true);
+}
+
+void Playground::predict(const std::string& uid) {
+  const PodId pod = live_pods_.at(uid).mirror;
+  const Explanation ex = mirror_sched_->explain(pod);
+  PredictionRecord r;
+  r.p.pod_uid = uid;
+  for (const NodeExplanation& n : ex.nodes) {  // ascending node id
+    if (!n.feasible || !n.scored) continue;
+    r.scored.emplace_back(n.node, n.total);
+    if (ex.chosen == n.node) r.p.predicted_score = n.total;
+  }
+  if (ex.chosen) {
+    r.p.predicted_node = mirror_->node(*ex.chosen).name;
+    mirror_->bind(pod, *ex.chosen, 0);  // tentative, so the rest of a burst spreads
+  }
+  predictions_[uid] = std::move(r);
+}
+
+void Playground::record_real_node(const std::string& uid, const std::string& node) {
+  const auto it = predictions_.find(uid);
+  if (it == predictions_.end() || it->second.p.real_node) return;
+  PredictionRecord& r = it->second;
+  r.p.real_node = node;
+  if (const auto m = mirror_by_name_.find(node); m != mirror_by_name_.end()) {
+    const auto s = std::lower_bound(r.scored.begin(), r.scored.end(), m->second, [](const auto& e, NodeId id) { return e.first < id; });
+    if (s != r.scored.end() && s->first == m->second) r.p.real_node_score = s->second;
+  }
+  r.scored = decltype(r.scored){};  // decided: free the per-node scores
+}
+
+void Playground::live_upsert_node(const KubeNode& node) {
+  std::lock_guard lock(mu_);
+  check_spec(node.spec);
+  upsert_node_locked(node);
+  ++version_;
+}
+
+void Playground::live_delete_node(const std::string& uid) {
+  std::lock_guard lock(mu_);
+  remove_live_node(uid);
+  ++version_;
+}
+
+void Playground::live_upsert_pod(const KubePod& pod) {
+  std::lock_guard lock(mu_);
+  check_pod(pod.pod);
+  upsert_pod_locked(pod);
+  ++version_;
+}
+
+void Playground::live_delete_pod(const std::string& uid) {
+  std::lock_guard lock(mu_);
+  remove_live_pod(uid);
+  ++version_;
+}
+
+void Playground::live_replace_all(const KubeList& list) {
+  std::lock_guard lock(mu_);
+  // Check everything first so a bad object leaves the state untouched.
+  for (const KubeNode& n : list.nodes) check_spec(n.spec);
+  for (const KubePod& p : list.pods) check_pod(p.pod);
+  std::unordered_set<std::string> node_uids, pod_uids;
+  for (const KubeNode& n : list.nodes) node_uids.insert(n.uid);
+  for (const KubePod& p : list.pods) pod_uids.insert(p.uid);
+  std::vector<std::string> gone;
+  for (const auto& [uid, lp] : live_pods_) {
+    if (!pod_uids.contains(uid)) gone.push_back(uid);
+  }
+  for (const std::string& uid : gone) remove_live_pod(uid);
+  gone.clear();
+  for (const auto& [uid, ln] : live_nodes_) {
+    if (!node_uids.contains(uid)) gone.push_back(uid);
+  }
+  for (const std::string& uid : gone) remove_live_node(uid);
+  for (const KubeNode& n : list.nodes) upsert_node_locked(n);
+  for (const KubePod& p : list.pods) upsert_pod_locked(p);  // list order is arrival order for predictions
+  ++version_;
+}
+
+void Playground::live_clear() {
+  std::lock_guard lock(mu_);
+  for (const auto& [uid, lp] : live_pods_) state_->retire(lp.main);
+  for (const auto& [uid, ln] : live_nodes_) drop_node(ln.main);  // local pods on them go back to pending
+  live_pods_.clear();
+  live_nodes_.clear();
+  waiting_.clear();
+  predictions_.clear();
+  reset_mirror();
+  ++version_;
+}
+
+std::vector<Prediction> Playground::predictions() const {
+  std::lock_guard lock(mu_);
+  std::vector<Prediction> out;
+  out.reserve(predictions_.size());
+  for (const auto& [uid, r] : predictions_) out.push_back(r.p);
+  std::sort(out.begin(), out.end(), [](const Prediction& a, const Prediction& b) { return a.pod_uid < b.pod_uid; });
+  return out;
+}
+
+Agreement Playground::agreement() const {
+  std::lock_guard lock(mu_);
+  Agreement a;
+  for (const auto& [uid, r] : predictions_) {
+    if (!r.p.real_node) continue;
+    ++a.decided;
+    if (*r.p.real_node == r.p.predicted_node) ++a.exact;
+    if (r.p.real_node_score == r.p.predicted_score) ++a.tie;
+  }
+  return a;
+}
+
+void Playground::set_sync_connected(bool connected) {
+  std::lock_guard lock(mu_);
+  sync_connected_ = connected;
+}
+
+std::optional<std::string> Playground::check_invariants() const {
+  std::lock_guard lock(mu_);
+  if (auto e = state_->check_invariants()) return "playground: " + *e;
+  if (auto e = mirror_->check_invariants()) return "mirror: " + *e;
+  return std::nullopt;
 }
 
 }  // namespace ksim
