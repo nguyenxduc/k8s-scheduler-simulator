@@ -60,9 +60,15 @@ std::string JobRunner::start(SimulateRequest request, const Playground& playgrou
         t.hourly_cost_cents = n.at("hourly_cost_cents").get<std::int64_t>();
       }
       t.initial_count = 1;
+      t.buyable = false;  // the autoscaler buys only the cluster file's types
       cluster.node_types.push_back(std::move(t));
     }
     if (cluster.node_types.empty()) throw InputError("the playground has no schedulable nodes to start from");
+    for (const NodeType& t : autoscale_types_.node_types) {
+      for (const NodeType& have : cluster.node_types) {
+        if (have.name == t.name) throw InputError("playground node '" + t.name + "' has the same name as an autoscaler node type");
+      }
+    }
     for (NodeType t : autoscale_types_.node_types) {  // the autoscaler may buy these, none exist at the start
       t.initial_count = 0;
       cluster.node_types.push_back(std::move(t));

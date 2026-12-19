@@ -154,3 +154,42 @@ TEST(JobsTest, UnknownIdAndFailure) {
   EXPECT_EQ(s.state, "failed");
   EXPECT_FALSE(s.error.empty());
 }
+
+TEST(JobsTest, AutoscalerNeverBuysPlaygroundTypes) {
+  ClusterConfig types = load_cluster_config(kExamples / "cluster.json");
+  types.autoscaler.min_nodes = 0;
+  JobRunner runner(kExamples, types);
+  Playground pg = empty_playground();
+  // A huge 1-cent node would be the autoscaler's favourite buy if it were for sale.
+  pg.add_local_node({"huge-cheap", {64000, 262144}, {}, {}, true}, 1);
+  const JobStatus s = wait_finished(runner, runner.start({"generate", 3000, true, {StrategyConfig{}}}, pg));
+  ASSERT_EQ(s.state, "done") << s.error;
+  ASSERT_EQ(s.rows.size(), 1u);
+  EXPECT_GT(s.rows[0].summary.nodes_added, 0u);  // the trace forces a scale-up
+
+  // Reference: the same cluster built by hand, playground type explicitly not for sale.
+  SimInput in;
+  in.cluster = types;
+  for (NodeType& t : in.cluster.node_types) t.initial_count = 0;
+  NodeType huge;
+  huge.name = "huge-cheap";
+  huge.allocatable = {64000, 262144};
+  huge.hourly_cost_cents = 1;
+  huge.initial_count = 1;
+  huge.buyable = false;
+  in.cluster.node_types.push_back(huge);
+  GeneratorConfig g;
+  g.pods = 3000;
+  in.pods = generate_trace(g);
+  const Summary expected = Simulator(in, StrategyConfig{}).run();
+  EXPECT_EQ(summary_to_json_without_wall(s.rows[0].summary), summary_to_json_without_wall(expected));
+  // Bought nodes come only from the cluster file: peak is more than the single playground node.
+  EXPECT_GT(s.rows[0].summary.nodes_peak, 1u);
+}
+
+TEST(JobsTest, TypeNameClashRejected) {
+  JobRunner runner = make_runner();  // cluster.json has types "small" and "large"
+  Playground pg = empty_playground();
+  pg.add_local_node({"small", {4000, 16384}, {}, {}, true}, 20);
+  EXPECT_THROW(runner.start({"sample", 0, true, {StrategyConfig{}}}, pg), InputError);
+}

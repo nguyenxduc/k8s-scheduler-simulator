@@ -128,3 +128,14 @@ TEST(AutoscalerTest, TypeCanHostChecksSelectorZonesAndTaints) {
   p.node_selector["zone"] = "c";
   EXPECT_FALSE(type_can_host(t, p));  // no such zone
 }
+
+TEST(AutoscalerTest, NonBuyableTypeIsNeverChosen) {
+  std::vector<NodeType> types = {type(16000, 65536, 0), type(4000, 16384, 20)};  // the free one is not for sale
+  types[0].buyable = false;
+  const std::vector<Resources> pending(4, Resources{3000, 8192});
+  for (const char* s : {"greedy", "dp-cover"}) {
+    const ScaleUpPlan p = plan_scale_up(types, pending, s, DpConfig{}, 100);
+    EXPECT_EQ(p.add_per_type[0], 0u) << s;
+    EXPECT_GT(p.add_per_type[1], 0u) << s;
+  }
+}

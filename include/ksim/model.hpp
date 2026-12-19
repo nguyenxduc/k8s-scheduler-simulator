@@ -49,6 +49,7 @@ struct NodeType {
   std::vector<KeyValue> taints;  // NoSchedule taints
   std::int64_t hourly_cost_cents = 0;
   std::uint32_t initial_count = 0;
+  bool buyable = true;  // false: the autoscaler never adds nodes of this type
   std::vector<std::string> zones;  // nodes of this type get zone labels round-robin
 };
 

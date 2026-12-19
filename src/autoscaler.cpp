@@ -110,8 +110,9 @@ bool type_can_host(const NodeType& type, const Pod& pod) {
          });
 }
 
-ScaleUpPlan plan_scale_up(std::span<const NodeType> types, std::span<const Resources> pending,
-                          std::string_view strategy, const DpConfig& dp, std::uint32_t max_new_nodes) {
+namespace {
+ScaleUpPlan plan_over(std::span<const NodeType> types, std::span<const Resources> pending, std::string_view strategy,
+                      const DpConfig& dp, std::uint32_t max_new_nodes) {
   ScaleUpPlan plan;
   plan.add_per_type.assign(types.size(), 0);
 
@@ -188,6 +189,24 @@ ScaleUpPlan plan_scale_up(std::span<const NodeType> types, std::span<const Resou
     ++plan.add_per_type[b.type];
     plan.hourly_cost_cents += types[b.type].hourly_cost_cents;
   }
+  return plan;
+}
+}  // namespace
+
+ScaleUpPlan plan_scale_up(std::span<const NodeType> types, std::span<const Resources> pending,
+                          std::string_view strategy, const DpConfig& dp, std::uint32_t max_new_nodes) {
+  std::vector<NodeType> buyable;
+  std::vector<std::uint32_t> index;
+  for (std::uint32_t t = 0; t < types.size(); ++t) {
+    if (types[t].buyable) {
+      buyable.push_back(types[t]);
+      index.push_back(t);
+    }
+  }
+  ScaleUpPlan inner = plan_over(buyable, pending, strategy, dp, max_new_nodes);
+  ScaleUpPlan plan = inner;
+  plan.add_per_type.assign(types.size(), 0);
+  for (std::size_t i = 0; i < index.size(); ++i) plan.add_per_type[index[i]] = inner.add_per_type[i];
   return plan;
 }
 
