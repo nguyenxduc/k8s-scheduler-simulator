@@ -6,6 +6,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -59,6 +60,13 @@ class FakeKubeApi {
   void set_list(const std::string& kind, std::vector<nlohmann::json> items, std::string rv) {
     std::lock_guard lock(mu_);
     lists_[kind] = {std::move(items), std::move(rv)};
+  }
+
+  // List requests for page `page` (0-based, counted in the client's `limit`) of `kind` are
+  // answered with HTTP `status`, `times` times. times = 0 heals.
+  void fail_list_page(const std::string& kind, std::size_t page, int status, std::size_t times = SIZE_MAX) {
+    std::lock_guard lock(mu_);
+    fail_[kind] = {page, status, times};
   }
 
   // Raw bytes for the watch stream of `kind`; each call is written as one HTTP chunk. Bytes
@@ -122,14 +130,31 @@ class FakeKubeApi {
     std::vector<nlohmann::json> items;
     std::string rv;
   };
+  struct Failure {
+    std::size_t page = 0;
+    int status = 0;
+    std::size_t times = 0;
+  };
 
   void serve(const std::string& kind, const httplib::Request& req, httplib::Response& res) {
     std::unique_lock lock(mu_);
     if (req.get_param_value("watch") != "true") {
+      // Paged when `limit` is given; the continue token is the offset of the next item.
       const List& l = lists_[kind];
-      const nlohmann::json body = {{"kind", kind == "nodes" ? "NodeList" : "PodList"},
-                                   {"metadata", {{"resourceVersion", l.rv}}},
-                                   {"items", l.items}};
+      const std::size_t limit = req.has_param("limit") ? std::stoul(req.get_param_value("limit")) : l.items.size();
+      const std::size_t from = req.has_param("continue") ? std::stoul(req.get_param_value("continue")) : 0;
+      if (Failure& f = fail_[kind]; f.times > 0 && limit > 0 && from / limit == f.page) {
+        --f.times;
+        res.status = f.status;
+        res.set_content(nlohmann::json{{"kind", "Status"}, {"code", f.status}}.dump(), "application/json");
+        return;
+      }
+      const std::size_t to = std::min(l.items.size(), from + std::max<std::size_t>(limit, 1));
+      nlohmann::json body = {{"kind", kind == "nodes" ? "NodeList" : "PodList"},
+                             {"metadata", {{"resourceVersion", l.rv}}},
+                             {"items", nlohmann::json::array()}};
+      for (std::size_t i = from; i < to; ++i) body["items"].push_back(l.items[i]);
+      if (to < l.items.size()) body["metadata"]["continue"] = std::to_string(to);
       res.set_content(body.dump(), "application/json");
       return;
     }
@@ -167,6 +192,7 @@ class FakeKubeApi {
   bool closing_ = false;
   std::map<std::string, List> lists_;
   std::map<std::string, std::deque<std::string>> queue_;
+  std::map<std::string, Failure> fail_;
   std::map<std::string, bool> gone_next_;
   std::map<std::string, std::uint64_t> streams_;       // watch streams opened, per kind
   std::map<std::string, std::uint64_t> dropped_upto_;  // streams with gen <= this are ended

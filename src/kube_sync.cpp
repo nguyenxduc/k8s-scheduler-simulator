@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <exception>
+#include <unordered_set>
 #include <utility>
 
 namespace ksim {
@@ -17,6 +18,7 @@ namespace {
 using json = nlohmann::json;
 constexpr std::chrono::milliseconds kMaxBackoff = std::chrono::seconds(30);
 constexpr std::size_t kMaxIgnored = 100;
+constexpr int kListPage = 500;  // items per list page
 
 const char* path_of(int k) { return k == 0 ? "/api/v1/nodes" : "/api/v1/pods"; }
 const char* kind_name(int k) { return k == 0 ? "node" : "pod"; }
@@ -120,6 +122,8 @@ SyncStatus KubeSync::status() const {
   s.nodes = count_[kNodes];
   s.pods = count_[kPods];
   s.ignored.assign(ignored_.begin(), ignored_.end());
+  s.last_error = error_[kNodes].empty() || error_[kPods].empty() ? error_[kNodes] + error_[kPods]
+                                                                 : error_[kNodes] + "; " + error_[kPods];
   return s;
 }
 
@@ -141,9 +145,10 @@ void KubeSync::run(Kind k) {
         failed = end == WatchEnd::Dropped;
       }
     } catch (const std::exception& e) {
-      ignore(std::string(kind_name(k)) + " sync error: " + e.what());
+      set_error(k, std::string(kind_name(k)) + " sync error: " + e.what());
       failed = true;
     } catch (...) {
+      set_error(k, std::string(kind_name(k)) + " sync error");
       failed = true;
     }
     if (failed && !stopping_) {
@@ -162,36 +167,65 @@ void KubeSync::run(Kind k) {
 }
 
 bool KubeSync::list(Kind k, std::string& rv) {
-  const auto res = clients_[k]->Get(path_of(k));
-  if (!res || res->status != 200) return false;
-  const json doc = json::parse(res->body, nullptr, false);
-  if (!doc.is_object() || !doc.contains("items") || !doc["items"].is_array()) return false;
-
-  auto& known = known_[k];
-  known.clear();
-  std::vector<KubeNode> nodes;
-  std::vector<KubePod> pods;
-  for (const json& item : doc["items"]) {
-    try {
-      if (k == kNodes) {
-        nodes.push_back(map_node(item));
-        known.insert(nodes.back().uid);
-      } else {
-        pods.push_back(map_pod(item));
-        const KubePod& p = pods.back();
-        for (const std::string& rule : p.ignored) ignore(p.ns + "/" + p.name + ": " + rule);
-        if (p.phase != "Succeeded" && p.phase != "Failed") known.insert(p.uid);
+  const std::string kind = kind_name(k);
+  const auto fail = [&](const std::string& why) {
+    set_error(k, kind + " list: " + why);
+    return false;
+  };
+  // Paged so no response holds the whole cluster. The relist applies only once the last page is
+  // in: a failed page leaves the playground and rv as they were.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    std::vector<KubeNode> nodes;
+    std::vector<KubePod> pods;
+    std::unordered_set<std::string> known;
+    std::vector<std::string> notes;
+    std::string cont, page_rv;
+    bool expired = false;
+    do {
+      std::string target = std::string(path_of(k)) + "?limit=" + std::to_string(kListPage);
+      if (!cont.empty()) target += "&continue=" + httplib::encode_uri_component(cont);
+      const auto res = clients_[k]->Get(target);
+      if (!res) return fail(httplib::to_string(res.error()));
+      if (res->status == 410 && !cont.empty()) {
+        expired = true;  // the continue token expired: start again from the first page
+        break;
       }
-    } catch (const std::exception& e) {
-      ignore(std::string(kind_name(k)) + " '" + meta(item, "name") + "' skipped: " + e.what());
-    }
+      if (res->status != 200) return fail("HTTP " + std::to_string(res->status));
+      const json doc = json::parse(res->body, nullptr, false);
+      if (!doc.is_object() || !doc.contains("items") || !doc["items"].is_array()) return fail("response is not a Kubernetes list");
+      for (const json& item : doc["items"]) {
+        try {
+          if (k == kNodes) {
+            nodes.push_back(map_node(item));
+            known.insert(nodes.back().uid);
+          } else {
+            pods.push_back(map_pod(item));
+            const KubePod& p = pods.back();
+            for (const std::string& rule : p.ignored) notes.push_back(p.ns + "/" + p.name + ": " + rule);
+            if (p.phase != "Succeeded" && p.phase != "Failed") known.insert(p.uid);
+          }
+        } catch (const std::exception& e) {
+          notes.push_back(kind + " '" + meta(item, "name") + "' skipped: " + e.what());
+        }
+      }
+      cont = meta(doc, "continue");
+      page_rv = meta(doc, "resourceVersion");
+    } while (!cont.empty());
+    if (expired) continue;
+    if (page_rv.empty()) return fail("no metadata.resourceVersion");
+
+    if (k == kNodes) pg_.live_replace_nodes(nodes);
+    else pg_.live_replace_pods(pods);
+    rv = page_rv;
+    known_[k] = std::move(known);
+    for (std::string& n : notes) ignore(std::move(n));
+    std::lock_guard lock(mu_);
+    rv_[k] = rv;
+    count_[k] = known_[k].size();
+    error_[k].clear();
+    return true;
   }
-  if (k == kNodes) pg_.live_replace_nodes(nodes);
-  else pg_.live_replace_pods(pods);
-  rv = meta(doc, "resourceVersion");
-  set_rv(k, rv);
-  set_count(k, known.size());
-  return true;
+  return fail("continue token expired 3 times in a row");
 }
 
 KubeSync::WatchEnd KubeSync::watch(Kind k, std::string& rv) {
@@ -199,18 +233,29 @@ KubeSync::WatchEnd KubeSync::watch(Kind k, std::string& rv) {
                              "&allowWatchBookmarks=true";
   LineBuffer buf;
   WatchEnd end = WatchEnd::Dropped;
-  clients_[k]->Get(
+  int status = 0;
+  bool error_event = false;  // an ERROR event ended the stream; apply_line recorded why
+  const auto res = clients_[k]->Get(
       target,
       [&](const httplib::Response& r) {
+        status = r.status;
         if (r.status == 410) end = WatchEnd::Gone;
         return r.status == 200 && !stopping_;
       },
       [&](const char* data, std::size_t n) {
         for (const std::string& line : buf.feed({data, n})) {
-          if (!apply_line(k, line, rv, end)) return false;
+          if (!apply_line(k, line, rv, end)) {
+            error_event = true;
+            return false;
+          }
         }
         return !stopping_;
       });
+  if (stopping_ || end == WatchEnd::Gone || error_event) return end;
+  const std::string kind = kind_name(k);
+  if (status != 0 && status != 200) set_error(k, kind + " watch: HTTP " + std::to_string(status));
+  else if (!res) set_error(k, kind + " watch: " + httplib::to_string(res.error()));
+  else set_error(k, kind + " watch: stream ended");
   return end;
 }
 
@@ -227,6 +272,7 @@ bool KubeSync::apply_line(Kind k, const std::string& line, std::string& rv, Watc
   if (type == "ERROR") {
     const auto code = obj.is_object() ? obj.find("code") : obj.end();
     end = code != obj.end() && code->is_number_integer() && code->get<std::int64_t>() == 410 ? WatchEnd::Gone : WatchEnd::Dropped;
+    if (end == WatchEnd::Dropped) set_error(k, kind + " watch: ERROR event: " + clip(obj.dump()));
     return false;
   }
   try {
@@ -258,6 +304,7 @@ bool KubeSync::apply_line(Kind k, const std::string& line, std::string& rv, Watc
   std::lock_guard lock(mu_);
   rv_[k] = rv;
   count_[k] = known_[k].size();
+  error_[k].clear();
   last_event_wall_ms_ =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   return true;
@@ -268,14 +315,9 @@ void KubeSync::set_state(Kind k, const char* state) {
   state_[k] = state;
 }
 
-void KubeSync::set_rv(Kind k, const std::string& rv) {
+void KubeSync::set_error(Kind k, std::string why) {
   std::lock_guard lock(mu_);
-  rv_[k] = rv;
-}
-
-void KubeSync::set_count(Kind k, std::size_t n) {
-  std::lock_guard lock(mu_);
-  count_[k] = n;
+  error_[k] = std::move(why);
 }
 
 void KubeSync::ignore(std::string what) {

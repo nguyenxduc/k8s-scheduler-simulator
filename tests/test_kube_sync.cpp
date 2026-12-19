@@ -57,6 +57,12 @@ bool eventually(F f, std::chrono::milliseconds timeout = 3s) {
   return f();
 }
 
+std::vector<json> many_nodes(const std::string& prefix, int n, const std::string& rv) {
+  std::vector<json> out;
+  for (int i = 0; i < n; ++i) out.push_back(node_json(prefix + std::to_string(i), prefix + "-" + std::to_string(i), rv));
+  return out;
+}
+
 // Names of live objects in the playground (pods are "namespace/name").
 std::set<std::string> live(const Playground& pg, const char* kind) {
   std::set<std::string> out;
@@ -204,13 +210,15 @@ TEST(KubeSyncTest, DroppedConnectionReconnectsFromLastVersion) {
 
 TEST(KubeSyncTest, OnlyGetRequests) {
   Fixture f;
+  f.api.set_list("nodes", many_nodes("a", 600, "10"), "10");  // two pages
   f.start();
+  ASSERT_EQ(f.api.count("/api/v1/nodes?limit=500&continue="), 1u);
   f.api.push_event("pods", "ADDED", pod_json("p2", "pod-2", "11"));
   f.api.drop_watch("pods");
   ASSERT_TRUE(eventually([&] { return f.api.watches("pods") == 2; }));
   f.sync->stop();
   const auto log = f.api.log();
-  ASSERT_GE(log.size(), 5u);
+  ASSERT_GE(log.size(), 6u);
   for (const auto& r : log) EXPECT_EQ(r.method, "GET") << r.target;
 }
 
@@ -252,4 +260,86 @@ TEST(KubeSyncTest, RejectsAnythingButPlainHttpHostPort) {
                           "http://:8001", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:80x"}) {
     EXPECT_THROW((KubeSync{pg, bad}), InputError) << bad;
   }
+}
+
+TEST(KubeSyncTest, PaginatedListAppliesOnceAfterLastPage) {
+  FakeKubeApi api;
+  Playground pg(no_nodes(), StrategyConfig{});
+  api.set_list("nodes", many_nodes("a", 1100, "7"), "7");
+  api.set_list("pods", {}, "7");
+  const std::uint64_t v0 = pg.version();
+  KubeSync sync(pg, api.url(), 5ms);
+  sync.start();
+  ASSERT_TRUE(eventually([&] { return api.watches("nodes") == 1 && api.watches("pods") == 1; }));
+  EXPECT_EQ(api.lists("nodes"), 3u);
+  EXPECT_EQ(api.count("/api/v1/nodes?limit=500&continue="), 2u);
+  EXPECT_EQ(api.count("/api/v1/pods?limit=500"), 1u);
+  EXPECT_EQ(pg.version(), v0 + 2) << "one replace per kind, after the last page";
+  EXPECT_EQ(live(pg, "nodes").size(), 1100u);
+  EXPECT_EQ(api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=7&allowWatchBookmarks=true");
+  const SyncStatus s = sync.status();
+  EXPECT_EQ(s.nodes, 1100u);
+  EXPECT_EQ(s.node_rv, "7");
+  EXPECT_EQ(s.reconnects, 0u);
+  EXPECT_EQ(s.last_error, "");
+}
+
+TEST(KubeSyncTest, ExpiredContinueTokenRestartsFromFirstPage) {
+  FakeKubeApi api;
+  Playground pg(no_nodes(), StrategyConfig{});
+  api.set_list("nodes", many_nodes("a", 600, "7"), "7");
+  api.set_list("pods", {}, "7");
+  api.fail_list_page("nodes", 1, 410, 1);
+  KubeSync sync(pg, api.url(), 5ms);
+  sync.start();
+  ASSERT_TRUE(eventually([&] { return api.watches("nodes") == 1; }));
+  EXPECT_EQ(api.lists("nodes"), 4u) << "page 0, page 1 (410), page 0, page 1";
+  EXPECT_EQ(live(pg, "nodes").size(), 600u);
+  EXPECT_EQ(sync.status().reconnects, 0u);
+}
+
+TEST(KubeSyncTest, FailedRelistKeepsLiveObjects) {
+  Fixture f;
+  f.api.set_list("nodes", many_nodes("a", 600, "10"), "10");
+  f.start();
+  ASSERT_EQ(live(f.pg, "nodes").size(), 600u);
+  const std::uint64_t v0 = f.pg.version();
+
+  f.api.set_list("nodes", many_nodes("b", 600, "20"), "20");
+  f.api.fail_list_page("nodes", 1, 500);
+  f.api.push_event("nodes", "ERROR", {{"kind", "Status"}, {"code", 410}});
+  ASSERT_TRUE(eventually([&] { return f.sync->status().reconnects >= 2; }));
+  SyncStatus s = f.sync->status();
+  EXPECT_NE(s.last_error.find("500"), std::string::npos) << s.last_error;
+  EXPECT_EQ(s.node_rv, "10");
+  EXPECT_EQ(s.nodes, 600u);
+  EXPECT_TRUE(s.ignored.empty());
+  EXPECT_EQ(f.pg.version(), v0) << "a failed relist changes nothing";
+  EXPECT_EQ(live(f.pg, "nodes").count("a-0"), 1u);
+  EXPECT_EQ(f.api.watches("nodes"), 1u);
+
+  f.api.fail_list_page("nodes", 1, 0, 0);  // heal
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true");
+  const std::set<std::string> nodes = live(f.pg, "nodes");
+  EXPECT_EQ(nodes.size(), 600u);
+  EXPECT_EQ(nodes.count("b-0"), 1u);
+  s = f.sync->status();
+  EXPECT_EQ(s.node_rv, "20");
+  EXPECT_EQ(s.last_error, "");
+}
+
+TEST(KubeSyncTest, EmptyListVersionIsAFailure) {
+  Fixture f;
+  f.api.set_list("nodes", {node_json("n1", "node-1", "10")}, "");
+  f.sync.emplace(f.pg, f.api.url(), 5ms);
+  f.sync->start();
+  ASSERT_TRUE(eventually([&] { return f.sync->status().reconnects >= 1; }));
+  EXPECT_NE(f.sync->status().last_error.find("resourceVersion"), std::string::npos) << f.sync->status().last_error;
+  EXPECT_TRUE(live(f.pg, "nodes").empty());
+  EXPECT_EQ(f.api.watches("nodes"), 0u);
+
+  f.api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 1; }));
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
 }

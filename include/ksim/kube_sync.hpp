@@ -29,6 +29,7 @@ struct SyncStatus {
   std::uint32_t reconnects = 0;       // restarts after a failed list or a dropped watch
   std::size_t nodes = 0, pods = 0;    // live objects known per kind
   std::vector<std::string> ignored;   // skipped objects and unsupported rules, last 100 distinct
+  std::string last_error;             // why each kind's last list or watch failed; "" once it succeeds again
 };
 
 // Splits a byte stream into complete lines; keeps the partial tail.
@@ -60,12 +61,11 @@ class KubeSync {
   enum class WatchEnd { Gone, Dropped };
 
   void run(Kind k);
-  bool list(Kind k, std::string& rv);  // false on failure
+  bool list(Kind k, std::string& rv);  // all pages, then one replace; false (and error_[k]) on failure
   WatchEnd watch(Kind k, std::string& rv);
   bool apply_line(Kind k, const std::string& line, std::string& rv, WatchEnd& end);  // false: end the stream
   void set_state(Kind k, const char* state);
-  void set_rv(Kind k, const std::string& rv);
-  void set_count(Kind k, std::size_t n);
+  void set_error(Kind k, std::string why);
   void ignore(std::string what);
   void sleep_backoff(std::chrono::milliseconds d);  // wakes early on stop()
 
@@ -91,6 +91,7 @@ class KubeSync {
   std::int64_t last_event_wall_ms_ = 0;
   std::uint32_t reconnects_ = 0;
   std::deque<std::string> ignored_;
+  std::array<std::string, 2> error_;  // per kind, cleared by its next success; kept apart from ignored_
 };
 
 }  // namespace ksim
