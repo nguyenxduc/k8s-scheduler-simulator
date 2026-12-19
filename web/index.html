@@ -2,11 +2,171 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ksim</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
 </head>
 <body>
-<h1>ksim</h1>
-<p>The ksim server is running. The web UI arrives in the next task; until then, the JSON API is at
-<a href="/api/state">/api/state</a>.</p>
+<header class="top">
+  <h1>ksim <span class="sub">scheduler playground</span></h1>
+  <div role="tablist" aria-label="Views" id="tabs">
+    <button role="tab" id="tab-playground" aria-controls="playground" aria-selected="true">Playground</button>
+    <button role="tab" id="tab-simulate" aria-controls="simulate" aria-selected="false" tabindex="-1">Simulate</button>
+  </div>
+</header>
+
+<main>
+<section id="playground" role="tabpanel" aria-labelledby="tab-playground">
+  <div class="cols">
+    <div class="col">
+      <section class="panel" aria-labelledby="h-cluster">
+        <h2 id="h-cluster">Cluster</h2>
+        <div class="row">
+          <button type="button" id="btn-export">Export snapshot</button>
+          <label class="file">Import snapshot <input type="file" id="file-snapshot" accept=".json,application/json"></label>
+          <label class="file">Import kubectl JSON <input type="file" id="file-kubectl" accept=".json,application/json"></label>
+          <button type="button" id="btn-reset" class="danger">Reset</button>
+        </div>
+        <p class="msg" id="msg-cluster" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="h-add-node">
+        <h2 id="h-add-node">Add node</h2>
+        <form id="form-node" class="grid">
+          <label>Name <input name="name" required autocomplete="off"></label>
+          <label>CPU (m) <input name="cpu_m" type="number" min="0" required value="4000"></label>
+          <label>Memory (MiB) <input name="mem_mib" type="number" min="0" required value="16384"></label>
+          <label>Price (cents/hour) <input name="price" type="number" min="0" placeholder="unpriced"></label>
+          <label class="wide">Labels <input name="labels" placeholder="zone=a, disk=ssd" autocomplete="off"></label>
+          <label class="wide">Taints <input name="taints" placeholder="dedicated=gpu" autocomplete="off"></label>
+          <div class="wide row"><button type="submit">Add node</button></div>
+        </form>
+        <form id="form-node-type" class="row">
+          <label>Or from type <select name="type" id="sel-node-type"></select></label>
+          <button type="submit">Add node of type</button>
+        </form>
+        <p class="msg" id="msg-node" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="h-nodes">
+        <h2 id="h-nodes">Nodes <span class="count" id="node-count"></span></h2>
+        <label class="filter">Filter <input id="filter-nodes" type="search" placeholder="name or label"></label>
+        <div class="scroll"><table class="list" id="node-table">
+          <thead><tr><th scope="col">Node</th><th scope="col">CPU</th><th scope="col">Memory</th><th scope="col">Pods</th><th scope="col">Labels / taints</th><th scope="col">Price ¢/h</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <p class="note" id="node-more"></p>
+        <p class="msg" id="msg-nodes" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="h-strategy">
+        <h2 id="h-strategy">Strategy</h2>
+        <form id="form-strategy" class="grid">
+          <label>Placement <select name="placement">
+            <option>kube-default</option><option>first-fit</option><option>best-fit</option><option>ffd-batch</option>
+          </select></label>
+          <label>Search <select name="search"><option>segtree</option><option>linear</option></select></label>
+          <label>Sample percent <input name="sample_percent" type="number" min="1" max="100"></label>
+          <label>Preemption <select name="preemption">
+            <option>none</option><option>greedy</option><option>dp-knapsack</option>
+          </select></label>
+          <label>LeastAllocated weight <input name="least_allocated" type="number" min="0"></label>
+          <label>MostAllocated weight <input name="most_allocated" type="number" min="0"></label>
+          <label>BalancedAllocation weight <input name="balanced_allocation" type="number" min="0"></label>
+          <label>Name <input name="name" autocomplete="off"></label>
+          <div class="wide row"><button type="submit">Apply strategy</button> <span class="note">Running pods stay put; only new decisions use it.</span></div>
+        </form>
+        <p class="msg" id="msg-strategy" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="h-sync">
+        <h2 id="h-sync">Live sync</h2>
+        <form id="form-sync" class="row">
+          <label>kubectl proxy URL <input name="proxy_url" value="http://127.0.0.1:8001" autocomplete="off"></label>
+          <button type="submit" id="btn-connect">Connect</button>
+          <button type="button" id="btn-disconnect">Disconnect</button>
+        </form>
+        <p class="note">Run <code>kubectl proxy</code> yourself; ksim only sends GET requests to it. Live objects are read-only here.</p>
+        <dl class="kv" id="sync-fields"></dl>
+        <div id="sync-ignored"></div>
+        <p class="msg" id="msg-sync" role="status"></p>
+      </section>
+    </div>
+
+    <div class="col">
+      <section class="panel" aria-labelledby="h-add-pod">
+        <h2 id="h-add-pod">Add pod</h2>
+        <form id="form-pod" class="grid">
+          <label>Name <input name="name" required autocomplete="off"></label>
+          <label>CPU (m) <input name="cpu_m" type="number" min="0" required value="500"></label>
+          <label>Memory (MiB) <input name="mem_mib" type="number" min="0" required value="1024"></label>
+          <label>Priority <input name="priority" type="number" value="0"></label>
+          <label class="wide">Labels <input name="labels" placeholder="app=web" autocomplete="off"></label>
+          <label class="wide">Node selector <input name="node_selector" placeholder="disk=ssd" autocomplete="off"></label>
+          <label class="wide">Tolerations <input name="tolerations" placeholder="dedicated=gpu" autocomplete="off"></label>
+          <label>Anti-affinity <input name="aa" placeholder="app=web" autocomplete="off"></label>
+          <label>Topology <select name="aa_topology"><option value="hostname">hostname</option><option value="zone">zone</option></select></label>
+          <div class="wide row"><button type="submit">Add pod</button></div>
+        </form>
+        <p class="msg" id="msg-pod" role="status"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="h-pods">
+        <h2 id="h-pods">Pods</h2>
+        <label class="filter">Filter <input id="filter-pods" type="search" placeholder="name or node"></label>
+        <h3>Pending <span class="count" id="pending-count"></span></h3>
+        <div class="scroll short"><table class="list" id="pending-table">
+          <thead><tr><th scope="col">Pod</th><th scope="col">Requests</th><th scope="col">Priority</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <h3>Running <span class="count" id="running-count"></span></h3>
+        <div class="scroll short"><table class="list" id="running-table">
+          <thead><tr><th scope="col">Pod</th><th scope="col">Requests</th><th scope="col">Node</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <p class="msg" id="msg-pods" role="status"></p>
+      </section>
+    </div>
+  </div>
+
+  <section class="panel" aria-labelledby="h-explain" id="explain-panel">
+    <h2 id="h-explain">Explanation</h2>
+    <div id="explain-out"><p class="note">Press Schedule or Explain on a pending pod.</p></div>
+  </section>
+
+  <dialog id="history" aria-labelledby="h-history">
+    <div class="drawer-head">
+      <h2 id="h-history">History</h2>
+      <button type="button" id="btn-history-close">Close</button>
+    </div>
+    <ol id="history-list" class="history-list"></ol>
+    <div id="history-out"></div>
+  </dialog>
+</section>
+
+<section id="simulate" role="tabpanel" aria-labelledby="tab-simulate" hidden>
+  <div class="panel">
+    <h2>Simulate</h2>
+    <p>Strategy comparisons over a trace arrive in the next step.</p>
+  </div>
+</section>
+</main>
+
+<footer class="status" aria-label="Status">
+  <div class="status-line">
+    <span id="st-sync"></span>
+    <span id="st-agree"></span>
+    <span id="st-error" class="err"></span>
+  </div>
+  <details id="st-details">
+    <summary>Disagreements <span id="st-dis-count"></span></summary>
+    <p class="note">Disagreements are expected: the real scheduler has plugins ksim lacks (topology spread, inter-pod affinity, image locality), breaks ties at random and samples nodes on large clusters. ksim predicts with kube-default and default weights.</p>
+    <div class="scroll short" id="st-dis"></div>
+  </details>
+</footer>
+
+<script src="app.js"></script>
+<script src="playground.js"></script>
 </body>
 </html>
