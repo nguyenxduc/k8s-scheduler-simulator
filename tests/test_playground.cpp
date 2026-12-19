@@ -291,7 +291,6 @@ TEST(PlaygroundTest, BadSnapshotIsRejectedAndLeavesStateUnchanged) {
       mutated([](json& j) { j["pods"][0]["requests"]["mem_mib"] = 1.5; }),
       mutated([](json& j) { j["pods"][0]["priority"] = 99999999999LL; }),
       mutated([](json& j) { j["pods"][0]["node"] = "ghost"; }),
-      mutated([](json& j) { j["pods"][0]["requests"]["cpu_m"] = 1000000; }),  // does not fit its node
       mutated([](json& j) { j["strategy"]["placement"] = "bogus"; }),
       mutated([](json& j) { j["strategy"]["sample_percent"] = "x"; }),
   };
@@ -301,6 +300,17 @@ TEST(PlaygroundTest, BadSnapshotIsRejectedAndLeavesStateUnchanged) {
     EXPECT_EQ(pg.state_json(), before) << "case " << i;
     EXPECT_EQ(pg.version(), v) << "case " << i;
   }
+}
+
+TEST(PlaygroundTest, SnapshotPodThatNoLongerFitsStaysPending) {
+  Playground pg(base_config(), StrategyConfig{});
+  pg.schedule(pg.add_local_pod(pod_of(500, 512), "p"));
+  json snap = pg.export_snapshot();
+  snap["pods"][0]["requests"]["cpu_m"] = 1000000;  // does not fit its node any more
+  ASSERT_NO_THROW(pg.import_snapshot(snap));
+  const json p = pg.state_json()["pods"][0];
+  EXPECT_EQ(p["state"], "pending");
+  EXPECT_TRUE(p["node"].is_null());
 }
 
 TEST(PlaygroundTest, ImportKubectlList) {

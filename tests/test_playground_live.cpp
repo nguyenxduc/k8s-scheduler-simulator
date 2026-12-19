@@ -305,6 +305,53 @@ TEST(PlaygroundLiveTest, RelistReconcilesByUid) {
   EXPECT_EQ(pg.check_invariants(), std::nullopt);
 }
 
+TEST(PlaygroundLiveTest, NodeOnlyRelistLeavesPodsIntact) {
+  Playground pg(no_nodes(), StrategyConfig{});
+  pg.live_replace_nodes({knode("u1", "n1", 4000, 4096), knode("u2", "n2", 4000, 4096)});
+  pg.live_replace_pods({kpod("p1", "one", 500, 512, "n1"), kpod("p2", "two", 500, 512)});
+  ASSERT_EQ(pg.predictions().size(), 1u);
+
+  pg.live_replace_nodes({knode("u1", "n1", 8000, 4096)});  // n2 gone, n1 grown
+  const json s = pg.state_json();
+  ASSERT_EQ(s["nodes"].size(), 1u);
+  EXPECT_EQ(node_named(pg, "n1")["allocatable"]["cpu_m"], 8000);
+  ASSERT_EQ(s["pods"].size(), 2u);
+  EXPECT_EQ(pod_named(pg, "default/one")["node"], "n1");
+  EXPECT_EQ(pod_named(pg, "default/two")["origin"], "live");
+  EXPECT_EQ(pg.predictions().size(), 1u);
+  EXPECT_EQ(pg.check_invariants(), std::nullopt);
+}
+
+TEST(PlaygroundLiveTest, PodOnlyRelistLeavesNodesIntact) {
+  Playground pg(no_nodes(), StrategyConfig{});
+  pg.live_replace_nodes({knode("u1", "n1", 4000, 4096), knode("u2", "n2", 4000, 4096)});
+  pg.live_replace_pods({kpod("p1", "one", 500, 512, "n1"), kpod("p2", "two", 500, 512, "n2")});
+
+  pg.live_replace_pods({kpod("p1", "one", 500, 512, "n1")});  // p2 gone
+  const json s = pg.state_json();
+  EXPECT_EQ(s["nodes"].size(), 2u);
+  ASSERT_EQ(s["pods"].size(), 1u);
+  EXPECT_EQ(pod_named(pg, "default/one")["node"], "n1");
+  EXPECT_EQ(node_named(pg, "n2")["allocated"]["cpu_m"], 0);
+  EXPECT_EQ(pg.check_invariants(), std::nullopt);
+}
+
+TEST(PlaygroundLiveTest, SnapshotOfOvercommittedNodeImportsWithOverflowPending) {
+  Playground pg(no_nodes(), StrategyConfig{});
+  pg.live_upsert_node(knode("u-n1", "n1", 1000, 1024));
+  pg.live_upsert_pod(kpod("p1", "x", 800, 512, "n1"));
+  pg.live_upsert_pod(kpod("p2", "y", 800, 512, "n1"));  // over-committed
+  const json snap = pg.export_snapshot();
+  pg.live_clear();
+
+  ASSERT_NO_THROW(pg.import_snapshot(snap));
+  EXPECT_EQ(node_named(pg, "n1")["origin"], "local");
+  EXPECT_EQ(pod_named(pg, "default/x")["node"], "n1");     // fits: bound
+  EXPECT_EQ(pod_named(pg, "default/y")["state"], "pending");  // no longer fits: pending
+  EXPECT_EQ(node_named(pg, "n1")["allocated"]["cpu_m"], 800);
+  EXPECT_EQ(pg.check_invariants(), std::nullopt);
+}
+
 TEST(PlaygroundLiveTest, LiveObjectsReadOnlyLocally) {
   Playground pg(no_nodes(), StrategyConfig{});
   pg.live_upsert_node(knode("u-n1", "n1", 4000, 4096));
@@ -379,6 +426,10 @@ TEST(PlaygroundLiveTest, EveryLiveCallBumpsVersion) {
   pg.live_delete_node("u-n1");
   EXPECT_TRUE(bumped());
   pg.live_replace_all({});
+  EXPECT_TRUE(bumped());
+  pg.live_replace_nodes({});
+  EXPECT_TRUE(bumped());
+  pg.live_replace_pods({});
   EXPECT_TRUE(bumped());
   pg.live_clear();
   EXPECT_TRUE(bumped());

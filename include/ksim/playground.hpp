@@ -87,9 +87,11 @@ class Playground {
   void live_delete_node(const std::string& uid);  // unknown uid: no-op
   void live_upsert_pod(const KubePod& pod);       // Succeeded/Failed phase -> delete
   void live_delete_pod(const std::string& uid);   // unknown uid: no-op
-  // Relist: reconciles nodes AND pods by uid (a uid missing from the list is deleted).
-  // Pods first seen Pending are predicted in list order.
-  void live_replace_all(const KubeList& list);
+  // Relist of one kind: reconciles it by uid (a uid missing from the list is deleted), leaving
+  // the other kind alone. Pods first seen Pending are predicted in list order.
+  void live_replace_nodes(const std::vector<KubeNode>& nodes);
+  void live_replace_pods(const std::vector<KubePod>& pods);
+  void live_replace_all(const KubeList& list);  // nodes, then pods, under one lock
   void live_clear();  // on sync stop: drops every live object and prediction
 
   std::vector<Prediction> predictions() const;  // sorted by pod uid
@@ -144,6 +146,8 @@ class Playground {
   void unwait(const std::string& uid, const LivePod& lp);
   void place_live_pod(const std::string& uid);  // bind to its real node in both states, or wait for it
   void predict(const std::string& uid);
+  void replace_nodes_locked(const std::vector<KubeNode>& nodes);
+  void replace_pods_locked(const std::vector<KubePod>& pods);
   void record_real_node(const std::string& uid, const std::string& node);
 
   mutable std::mutex mu_;

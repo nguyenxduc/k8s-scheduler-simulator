@@ -490,15 +490,9 @@ void Playground::import_snapshot(const json& snapshot) {
       if (!index.emplace(n.spec.name, nodes.size()).second) fail("duplicate node name '" + n.spec.name + "'");
       nodes.push_back(std::move(n));
     }
-    std::vector<Resources> used(nodes.size());
     for (const json& e : jp) {
       PodIn p = parse_pod(e);
-      if (p.node) {
-        const auto it = index.find(*p.node);
-        if (it == index.end()) fail("pod '" + p.name + "' is bound to unknown node '" + *p.node + "'");
-        used[it->second] += p.pod.requests;
-        if (!fits_in(used[it->second], nodes[it->second].spec.allocatable)) fail("pod '" + p.name + "' does not fit on node '" + *p.node + "'");
-      }
+      if (p.node && !index.contains(*p.node)) fail("pod '" + p.name + "' is bound to unknown node '" + *p.node + "'");
       pods.push_back(std::move(p));
     }
   } catch (const json::exception& e) {
@@ -510,7 +504,10 @@ void Playground::import_snapshot(const json& snapshot) {
   for (const NodeIn& n : nodes) add_node_locked(n.spec, n.price);
   for (PodIn& p : pods) {
     const PodId id = add_pod_locked(p.pod, p.name);
-    if (p.node) state_->bind(id, *alive_node(*p.node), 0);
+    if (!p.node) continue;
+    const NodeId node = *alive_node(*p.node);
+    // A pod that no longer fits (e.g. exported from an over-committed live node) stays pending.
+    if (fits_in(state_->pod(id).requests, state_->free(node))) state_->bind(id, node, 0);
   }
   ++version_;
 }
@@ -724,26 +721,48 @@ void Playground::live_delete_pod(const std::string& uid) {
   ++version_;
 }
 
-void Playground::live_replace_all(const KubeList& list) {
-  std::lock_guard lock(mu_);
-  // Check everything first so a bad object leaves the state untouched.
-  for (const KubeNode& n : list.nodes) check_spec(n.spec);
-  for (const KubePod& p : list.pods) check_pod(p.pod);
-  std::unordered_set<std::string> node_uids, pod_uids;
-  for (const KubeNode& n : list.nodes) node_uids.insert(n.uid);
-  for (const KubePod& p : list.pods) pod_uids.insert(p.uid);
+// Both check everything first, so a bad object leaves the state untouched.
+void Playground::replace_nodes_locked(const std::vector<KubeNode>& nodes) {
+  for (const KubeNode& n : nodes) check_spec(n.spec);
+  std::unordered_set<std::string> uids;
+  for (const KubeNode& n : nodes) uids.insert(n.uid);
   std::vector<std::string> gone;
-  for (const auto& [uid, lp] : live_pods_) {
-    if (!pod_uids.contains(uid)) gone.push_back(uid);
-  }
-  for (const std::string& uid : gone) remove_live_pod(uid);
-  gone.clear();
   for (const auto& [uid, ln] : live_nodes_) {
-    if (!node_uids.contains(uid)) gone.push_back(uid);
+    if (!uids.contains(uid)) gone.push_back(uid);
   }
   for (const std::string& uid : gone) remove_live_node(uid);
-  for (const KubeNode& n : list.nodes) upsert_node_locked(n);
-  for (const KubePod& p : list.pods) upsert_pod_locked(p);  // list order is arrival order for predictions
+  for (const KubeNode& n : nodes) upsert_node_locked(n);
+}
+
+void Playground::replace_pods_locked(const std::vector<KubePod>& pods) {
+  for (const KubePod& p : pods) check_pod(p.pod);
+  std::unordered_set<std::string> uids;
+  for (const KubePod& p : pods) uids.insert(p.uid);
+  std::vector<std::string> gone;
+  for (const auto& [uid, lp] : live_pods_) {
+    if (!uids.contains(uid)) gone.push_back(uid);
+  }
+  for (const std::string& uid : gone) remove_live_pod(uid);
+  for (const KubePod& p : pods) upsert_pod_locked(p);  // list order is arrival order for predictions
+}
+
+void Playground::live_replace_nodes(const std::vector<KubeNode>& nodes) {
+  std::lock_guard lock(mu_);
+  replace_nodes_locked(nodes);
+  ++version_;
+}
+
+void Playground::live_replace_pods(const std::vector<KubePod>& pods) {
+  std::lock_guard lock(mu_);
+  replace_pods_locked(pods);
+  ++version_;
+}
+
+void Playground::live_replace_all(const KubeList& list) {
+  std::lock_guard lock(mu_);
+  for (const KubePod& p : list.pods) check_pod(p.pod);  // fail before the node pass changes anything
+  replace_nodes_locked(list.nodes);
+  replace_pods_locked(list.pods);
   ++version_;
 }
 
