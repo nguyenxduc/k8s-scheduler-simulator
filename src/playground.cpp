@@ -333,7 +333,10 @@ void Playground::remove_local_node(const std::string& name) {
 
 void Playground::set_node_price(const std::string& name, std::optional<std::int64_t> cents) {
   std::lock_guard lock(mu_);
-  const NodeId id = require_local_node(name);
+  // Price is the one editable field on a live node too (spec rule 4): no origin check here.
+  const auto found = alive_node(name);
+  if (!found) fail("node '" + name + "' not found");
+  const NodeId id = *found;
   check_price(cents);
   node_meta_[id].price = cents;
   ++version_;
