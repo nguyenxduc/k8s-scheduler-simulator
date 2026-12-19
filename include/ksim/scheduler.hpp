@@ -2,6 +2,7 @@
 
 #include "ksim/cluster_state.hpp"
 #include "ksim/config.hpp"
+#include "ksim/explain.hpp"
 #include "ksim/node_search.hpp"
 
 #include <chrono>
@@ -30,6 +31,10 @@ class Scheduler {
   // Result i belongs to input pod i.
   std::vector<ScheduleResult> schedule_batch(std::span<const PodId> pods, SimTime now);
 
+  // What schedule_one would decide for `pod` right now, with every filter and score behind it.
+  // Read-only: `chosen` and `preemption` come from the same code decide() runs.
+  Explanation explain(PodId pod) const;
+
   // Called with the wall-clock duration of every schedule_one decision.
   void set_decision_observer(std::function<void(std::chrono::nanoseconds)> observer) {
     observer_ = std::move(observer);
@@ -37,6 +42,8 @@ class Scheduler {
 
  private:
   ScheduleResult decide(PodId pod, SimTime now);
+  std::optional<PreemptionPlan> plan_for(const Pod& pod, bool& dp_fallback) const;
+  std::size_t sample_limit() const;
   std::optional<NodeId> select_node(const Pod& pod) const;
   std::optional<NodeId> select_scored(const Pod& pod) const;
   std::optional<NodeId> select_first_fit(const Pod& pod) const;

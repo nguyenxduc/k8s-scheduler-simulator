@@ -9,9 +9,23 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <tuple>
 
 namespace ksim {
+
+namespace {
+
+// Leftover in the dominant (most-left-over) dimension after placing the pod, in permille of the node.
+std::int64_t best_fit_left(const ClusterState& state, const Pod& pod, NodeId n) {
+  const Node& node = state.node(n);
+  const Resources after = state.free(n) - pod.requests;
+  return std::max(after.cpu_m * 1000 / node.allocatable.cpu_m, after.mem_mib * 1000 / node.allocatable.mem_mib);
+}
+
+std::string res_text(Resources r) { return std::to_string(r.cpu_m) + "m CPU / " + std::to_string(r.mem_mib) + "Mi"; }
+
+}  // namespace
 
 Scheduler::Scheduler(ClusterState& state, StrategyConfig config, NodeSearch& search, ThreadPool* pool)
     : state_(state), config_(std::move(config)), search_(search), pool_(pool) {}
@@ -58,12 +72,7 @@ ScheduleResult Scheduler::decide(PodId pod_id, SimTime now) {
   }
   if (config_.preemption == "none") return result;
 
-  // PostFilter: only nodes that pass every non-resource filter can be helped by evicting pods.
-  std::vector<NodeId> candidates;
-  for (NodeId n = 0; n < state_.node_count(); ++n) {
-    if (passes_non_resource_filters(state_, pod, n)) candidates.push_back(n);
-  }
-  auto plan = plan_preemption(state_, pod, config_.preemption, config_.dp, candidates, result.dp_fallback);
+  auto plan = plan_for(pod, result.dp_fallback);
   if (!plan) return result;
   // Simplification vs kube-scheduler: victims leave immediately (no graceful termination)
   // and the preemptor binds in the same decision.
@@ -74,6 +83,15 @@ ScheduleResult Scheduler::decide(PodId pod_id, SimTime now) {
   return result;
 }
 
+std::optional<PreemptionPlan> Scheduler::plan_for(const Pod& pod, bool& dp_fallback) const {
+  // PostFilter: only nodes that pass every non-resource filter can be helped by evicting pods.
+  std::vector<NodeId> candidates;
+  for (NodeId n = 0; n < state_.node_count(); ++n) {
+    if (passes_non_resource_filters(state_, pod, n)) candidates.push_back(n);
+  }
+  return plan_preemption(state_, pod, config_.preemption, config_.dp, candidates, dp_fallback);
+}
+
 std::optional<NodeId> Scheduler::select_node(const Pod& pod) const {
   // ffd-batch orders the batch in schedule_batch, then places each pod first-fit.
   if (config_.placement == "first-fit" || config_.placement == "ffd-batch") return select_first_fit(pod);
@@ -81,13 +99,15 @@ std::optional<NodeId> Scheduler::select_node(const Pod& pod) const {
   return select_scored(pod);  // kube-default
 }
 
-std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {
+std::size_t Scheduler::sample_limit() const {
   // percentageOfNodesToScore: on big clusters, stop after enough feasible nodes. Trades
   // placement quality for latency; the floor of 100 keeps small clusters exact.
-  std::size_t limit = std::numeric_limits<std::size_t>::max();
-  if (config_.sample_percent < 100) {
-    limit = std::max<std::size_t>(100, state_.alive_node_count() * static_cast<std::size_t>(config_.sample_percent) / 100);
-  }
+  if (config_.sample_percent >= 100) return std::numeric_limits<std::size_t>::max();
+  return std::max<std::size_t>(100, state_.alive_node_count() * static_cast<std::size_t>(config_.sample_percent) / 100);
+}
+
+std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {
+  const std::size_t limit = sample_limit();
   std::optional<NodeId> best;
   std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
   auto consider = [&](NodeId n, std::int64_t score) {
@@ -150,10 +170,7 @@ std::optional<NodeId> Scheduler::select_best_fit(const Pod& pod) const {
   std::int64_t best_left = std::numeric_limits<std::int64_t>::max();
   search_.for_each_fit(pod.requests, [&](NodeId n) {
     if (!passes_all_filters(state_, pod, n)) return true;
-    const Node& node = state_.node(n);
-    const Resources after = state_.free(n) - pod.requests;
-    const std::int64_t left = std::max(after.cpu_m * 1000 / node.allocatable.cpu_m,
-                                       after.mem_mib * 1000 / node.allocatable.mem_mib);
+    const std::int64_t left = best_fit_left(state_, pod, n);
     if (left < best_left) {
       best_left = left;
       best = n;
@@ -161,6 +178,97 @@ std::optional<NodeId> Scheduler::select_best_fit(const Pod& pod) const {
     return true;
   });
   return best;
+}
+
+Explanation Scheduler::explain(PodId pod_id) const {
+  const Pod& pod = state_.pod(pod_id);
+  Explanation ex;
+  ex.strategy = config_.name;
+  const bool kube_default = !(config_.placement == "first-fit" || config_.placement == "ffd-batch" ||
+                              config_.placement == "best-fit");
+  ex.chosen = select_node(pod);  // the same call decide() makes
+  if (!ex.chosen && config_.preemption != "none") {
+    bool dp_fallback = false;
+    if (auto plan = plan_for(pod, dp_fallback)) {
+      ex.chosen = plan->node;
+      ex.preemption = std::move(plan);
+    }
+  }
+  if (!ex.chosen) ex.failure = config_.preemption == "none" ? "no feasible node" : "no feasible node and no preemption plan";
+
+  const std::size_t limit = sample_limit();
+  std::size_t feasible_seen = 0;
+  for (NodeId n = 0; n < state_.node_count(); ++n) {
+    const Node& node = state_.node(n);
+    if (!node.alive) continue;
+    NodeExplanation ne;
+    ne.node = n;
+    auto add = [&](const char* plugin, bool ok, std::string reason) {
+      ne.filters.push_back({plugin, ok, ok ? std::string{} : std::move(reason)});
+    };
+    add("NodeUnschedulable", filter_node_unschedulable(state_, pod, n), "node is cordoned");
+
+    std::string taint_reason;
+    for (const KeyValue& taint : node.taints) {
+      bool tolerated = false;
+      for (const KeyValue& t : pod.tolerations) {
+        tolerated = tolerated || t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
+      }
+      if (!tolerated) {
+        taint_reason = "taint " + taint.key + "=" + taint.value + " not tolerated";
+        break;
+      }
+    }
+    add("TaintToleration", filter_taint_toleration(state_, pod, n), taint_reason);
+
+    std::string label_reason;
+    for (const auto& [k, v] : pod.node_selector) {
+      auto it = node.labels.find(k);
+      if (it == node.labels.end() || it->second != v) {
+        label_reason = "label " + k + "=" + v + " missing";
+        break;
+      }
+    }
+    add("NodeSelector", filter_node_selector(state_, pod, n), label_reason);
+
+    add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
+        "needs " + res_text(pod.requests) + ", free " + res_text(state_.free(n)));
+
+    std::string anti_reason;
+    if (pod.anti_affinity) {
+      const AntiAffinity& t = *pod.anti_affinity;
+      anti_reason = "pod with " + t.match.key + "=" + t.match.value + " already in " + t.topology_key + " " +
+                    state_.topology_value(n, t.topology_key);
+    }
+    add("PodAntiAffinity", filter_pod_anti_affinity(state_, pod, n), anti_reason);
+
+    ne.feasible = std::all_of(ne.filters.begin(), ne.filters.end(), [](const FilterResult& f) { return f.passed; });
+    if (ne.feasible) {
+      ++feasible_seen;
+      if (kube_default) {
+        ne.scored = feasible_seen <= limit;  // select_scored stops after `limit` feasible nodes, ascending id
+        if (ne.scored) {
+          const ScoreWeights& w = config_.score_weights;
+          const struct { const char* name; std::int64_t raw; std::int64_t weight; } rows[] = {
+              {"LeastAllocated", score_least_allocated(state_, pod, n), w.least_allocated},
+              {"MostAllocated", score_most_allocated(state_, pod, n), w.most_allocated},
+              {"BalancedAllocation", score_balanced_allocation(state_, pod, n), w.balanced_allocation}};
+          for (const auto& r : rows) {
+            ne.scores.push_back({r.name, r.raw, r.weight, r.raw * r.weight});
+            ne.total += r.raw * r.weight;
+          }
+        } else {
+          ne.placement_note = "not scored: sample_percent limit reached";
+        }
+      } else if (config_.placement == "best-fit") {
+        ne.placement_note = "best-fit leftover " + std::to_string(best_fit_left(state_, pod, n)) + " permille";
+      } else {
+        ne.placement_note = "first-fit takes the lowest feasible id";
+      }
+    }
+    ex.nodes.push_back(std::move(ne));
+  }
+  return ex;
 }
 
 }  // namespace ksim
