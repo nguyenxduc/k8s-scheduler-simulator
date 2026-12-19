@@ -106,11 +106,12 @@ std::size_t Scheduler::sample_limit() const {
   return std::max<std::size_t>(100, state_.alive_node_count() * static_cast<std::size_t>(config_.sample_percent) / 100);
 }
 
-std::optional<NodeId> Scheduler::select_scored(const Pod& pod) const {
+std::optional<NodeId> Scheduler::select_scored(const Pod& pod, std::vector<std::pair<NodeId, std::int64_t>>* totals) const {
   const std::size_t limit = sample_limit();
   std::optional<NodeId> best;
   std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
   auto consider = [&](NodeId n, std::int64_t score) {
+    if (totals) totals->emplace_back(n, score);
     if (score > best_score) {  // ascending id: strict '>' keeps the lowest id on ties
       best_score = score;
       best = n;
@@ -178,6 +179,12 @@ std::optional<NodeId> Scheduler::select_best_fit(const Pod& pod) const {
     return true;
   });
   return best;
+}
+
+ScoredNodes Scheduler::feasible_totals(PodId pod) const {
+  ScoredNodes out;
+  out.chosen = select_scored(state_.pod(pod), &out.totals);
+  return out;
 }
 
 Explanation Scheduler::explain(PodId pod_id) const {

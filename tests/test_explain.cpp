@@ -155,6 +155,54 @@ TEST(ExplainTest, TableConsistentWithChoice) {
   }
 }
 
+// The string-free entry point predictions use must agree with explain() exactly.
+TEST(ExplainTest, FeasibleTotalsMatchExplain) {
+  auto expected = [](const Explanation& ex) {
+    std::vector<std::pair<NodeId, std::int64_t>> v;
+    for (const NodeExplanation& n : ex.nodes) {
+      if (n.feasible && n.scored) v.emplace_back(n.node, n.total);
+    }
+    return v;
+  };
+  int compared = 0;
+  for (std::uint32_t seed = 0; seed < 100; ++seed) {
+    for (std::int64_t sample : {100, 30}) {
+      StrategyConfig cfg;
+      cfg.preemption = "none";
+      cfg.sample_percent = sample;
+      World w(cfg);
+      for (PodId p : populate(w, seed)) {
+        const Explanation ex = w.sched->explain(p);
+        const ScoredNodes s = w.sched->feasible_totals(p);
+        ASSERT_EQ(s.chosen, ex.chosen) << "seed " << seed << " sample " << sample;
+        ASSERT_EQ(s.totals, expected(ex)) << "seed " << seed << " sample " << sample;
+        compared += !s.totals.empty();
+      }
+    }
+  }
+  EXPECT_GT(compared, 100);  // not vacuous
+
+  // Sampling active: 300 feasible nodes at 50% -> 150 scored, the same ones explain marks.
+  StrategyConfig cfg;
+  cfg.preemption = "none";
+  cfg.sample_percent = 50;
+  World w(cfg);
+  std::mt19937 rng(3);
+  for (int i = 0; i < 300; ++i) {
+    NodeSpec s;
+    s.name = "n" + std::to_string(i);
+    s.allocatable = {2000 + 1000 * static_cast<std::int64_t>(rng() % 4), 8192};
+    w.state->add_node(s, 0);
+  }
+  Pod p;
+  p.requests = {100, 100};
+  const PodId id = w.state->add_pod(p);
+  const ScoredNodes s = w.sched->feasible_totals(id);
+  EXPECT_EQ(s.totals.size(), 150u);
+  EXPECT_EQ(s.totals, expected(w.sched->explain(id)));
+  EXPECT_EQ(s.chosen, w.sched->explain(id).chosen);
+}
+
 TEST(ExplainTest, SampledNodesMarked) {
   // limit = max(100, alive * percent / 100): 300 feasible nodes at 50% -> exactly 150 scored.
   StrategyConfig cfg;

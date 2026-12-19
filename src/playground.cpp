@@ -198,6 +198,13 @@ bool same_spec(const Pod& a, const Pod& b) {
          a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
+// Total for `node` in an ascending (node, total) list, if it was scored.
+std::optional<std::int64_t> total_on(const std::vector<std::pair<NodeId, std::int64_t>>& scored, NodeId node) {
+  const auto it = std::lower_bound(scored.begin(), scored.end(), node, [](const auto& e, NodeId id) { return e.first < id; });
+  if (it == scored.end() || it->first != node) return std::nullopt;
+  return it->second;
+}
+
 std::int64_t wall_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -668,17 +675,14 @@ void Playground::place_live_pod(const std::string& uid) {
 
 void Playground::predict(const std::string& uid) {
   const PodId pod = live_pods_.at(uid).mirror;
-  const Explanation ex = mirror_sched_->explain(pod);
+  ScoredNodes s = mirror_sched_->feasible_totals(pod);  // explain() without its strings: bursts are large
   PredictionRecord r;
   r.p.pod_uid = uid;
-  for (const NodeExplanation& n : ex.nodes) {  // ascending node id
-    if (!n.feasible || !n.scored) continue;
-    r.scored.emplace_back(n.node, n.total);
-    if (ex.chosen == n.node) r.p.predicted_score = n.total;
-  }
-  if (ex.chosen) {
-    r.p.predicted_node = mirror_->node(*ex.chosen).name;
-    mirror_->bind(pod, *ex.chosen, 0);  // tentative, so the rest of a burst spreads
+  r.scored = std::move(s.totals);  // ascending node id
+  if (s.chosen) {
+    r.p.predicted_score = total_on(r.scored, *s.chosen).value_or(0);
+    r.p.predicted_node = mirror_->node(*s.chosen).name;
+    mirror_->bind(pod, *s.chosen, 0);  // tentative, so the rest of a burst spreads
   }
   predictions_[uid] = std::move(r);
 }
@@ -688,10 +692,7 @@ void Playground::record_real_node(const std::string& uid, const std::string& nod
   if (it == predictions_.end() || it->second.p.real_node) return;
   PredictionRecord& r = it->second;
   r.p.real_node = node;
-  if (const auto m = mirror_by_name_.find(node); m != mirror_by_name_.end()) {
-    const auto s = std::lower_bound(r.scored.begin(), r.scored.end(), m->second, [](const auto& e, NodeId id) { return e.first < id; });
-    if (s != r.scored.end() && s->first == m->second) r.p.real_node_score = s->second;
-  }
+  if (const auto m = mirror_by_name_.find(node); m != mirror_by_name_.end()) r.p.real_node_score = total_on(r.scored, m->second);
   r.scored = decltype(r.scored){};  // decided: free the per-node scores
 }
 

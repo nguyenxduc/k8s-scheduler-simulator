@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ksim {
@@ -19,6 +20,13 @@ struct ScheduleResult {
   std::optional<NodeId> node;     // set when the pod was bound
   std::vector<PodId> preempted;   // pods evicted to make room
   bool dp_fallback = false;       // DP preemption fell back to greedy
+};
+
+// kube-default scoring without the explanation strings: what explain() reports as `chosen` and
+// as (node, total) for every feasible, scored node, ascending id.
+struct ScoredNodes {
+  std::optional<NodeId> chosen;
+  std::vector<std::pair<NodeId, std::int64_t>> totals;
 };
 
 // One scheduling decision per pod, in kube-scheduler's order:
@@ -34,6 +42,8 @@ class Scheduler {
   // What schedule_one would decide for `pod` right now, with every filter and score behind it.
   // Read-only: `chosen` and `preemption` come from the same code decide() runs.
   Explanation explain(PodId pod) const;
+  // kube-default only (whatever the placement) and no preemption; same code as schedule_one.
+  ScoredNodes feasible_totals(PodId pod) const;
 
   // Called with the wall-clock duration of every schedule_one decision.
   void set_decision_observer(std::function<void(std::chrono::nanoseconds)> observer) {
@@ -45,7 +55,8 @@ class Scheduler {
   std::optional<PreemptionPlan> plan_for(const Pod& pod, bool& dp_fallback) const;
   std::size_t sample_limit() const;
   std::optional<NodeId> select_node(const Pod& pod) const;
-  std::optional<NodeId> select_scored(const Pod& pod) const;
+  // Fills `totals` (if given) with every scored node, ascending id.
+  std::optional<NodeId> select_scored(const Pod& pod, std::vector<std::pair<NodeId, std::int64_t>>* totals = nullptr) const;
   std::optional<NodeId> select_first_fit(const Pod& pod) const;
   std::optional<NodeId> select_best_fit(const Pod& pod) const;
 
