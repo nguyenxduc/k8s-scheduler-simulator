@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace ksim {
 namespace {
@@ -202,7 +203,11 @@ KubePod map_pod(const json& obj) {
     if (const std::string nn = str(spec, "nodeName"); !nn.empty()) p.node_name = nn;
     p.pod.labels = string_map(sub(meta, "labels"));
     p.pod.node_selector = string_map(sub(spec, "nodeSelector"));
-    p.pod.priority = spec.value("priority", 0);
+    if (const auto it = spec.find("priority"); it != spec.end() && !it->is_null()) {
+      const auto v = it->get<std::int64_t>();
+      if (!std::in_range<std::int32_t>(v)) throw InputError("pod priority out of int32 range");
+      p.pod.priority = static_cast<std::int32_t>(v);
+    }
 
     Resources sum, init_max;
     for (const auto& c : sub(spec, "containers")) sum += parse_resources(sub(sub(c, "resources"), "requests"), true);
@@ -225,13 +230,15 @@ KubePod map_pod(const json& obj) {
 KubeList map_list(const json& doc) {
   if (!doc.is_object() || !doc.contains("items") || !doc.at("items").is_array())
     throw InputError("expected a Kubernetes List with an items array");
-  KubeList out;
-  for (const auto& item : doc.at("items")) {
-    const std::string kind = item.is_object() ? item.value("kind", "") : "";
-    if (kind == "Node") out.nodes.push_back(map_node(item));
-    else if (kind == "Pod") out.pods.push_back(map_pod(item));
-  }
-  return out;
+  return wrap([&] {
+    KubeList out;
+    for (const auto& item : doc.at("items")) {
+      const std::string kind = item.is_object() ? item.value("kind", "") : "";
+      if (kind == "Node") out.nodes.push_back(map_node(item));
+      else if (kind == "Pod") out.pods.push_back(map_pod(item));
+    }
+    return out;
+  });
 }
 
 }  // namespace ksim

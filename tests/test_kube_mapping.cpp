@@ -118,3 +118,15 @@ TEST(KubeMapping, List) {
   EXPECT_FALSE(l.pods[1].node_name);
   EXPECT_EQ(l.pods[1].pod.requests, (Resources{0, 1024}));
 }
+
+TEST(KubeMapping, MalformedListAndPriority) {
+  EXPECT_THROW(map_list({{"items", {{{"kind", 5}}}}}), InputError);
+  EXPECT_THROW(map_list({{"items", 5}}), InputError);
+  auto j = load("pod.json");
+  j["spec"]["priority"] = 3000000000LL;
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = "high";
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = -2147483648LL;
+  EXPECT_EQ(map_pod(j).pod.priority, INT32_MIN);
+}
