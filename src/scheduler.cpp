@@ -208,6 +208,19 @@ Explanation Scheduler::explain(PodId pod_id) const {
     };
     add("NodeUnschedulable", filter_node_unschedulable(state_, pod, n), "node is cordoned");
 
+    add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
+        "needs " + res_text(pod.requests) + ", free " + res_text(state_.free(n)));
+
+    std::string label_reason;
+    for (const auto& [k, v] : pod.node_selector) {
+      auto it = node.labels.find(k);
+      if (it == node.labels.end() || it->second != v) {
+        label_reason = "label " + k + "=" + v + " missing";
+        break;
+      }
+    }
+    add("NodeSelector", filter_node_selector(state_, pod, n), label_reason);
+
     std::string taint_reason;
     for (const KeyValue& taint : node.taints) {
       bool tolerated = false;
@@ -220,19 +233,6 @@ Explanation Scheduler::explain(PodId pod_id) const {
       }
     }
     add("TaintToleration", filter_taint_toleration(state_, pod, n), taint_reason);
-
-    std::string label_reason;
-    for (const auto& [k, v] : pod.node_selector) {
-      auto it = node.labels.find(k);
-      if (it == node.labels.end() || it->second != v) {
-        label_reason = "label " + k + "=" + v + " missing";
-        break;
-      }
-    }
-    add("NodeSelector", filter_node_selector(state_, pod, n), label_reason);
-
-    add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
-        "needs " + res_text(pod.requests) + ", free " + res_text(state_.free(n)));
 
     std::string anti_reason;
     if (pod.anti_affinity) {

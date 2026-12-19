@@ -190,10 +190,14 @@ TEST(ExplainTest, FilterReasonsAreSpecific) {
   const Explanation ex = w.sched->explain(w.state->add_pod(p));
   ASSERT_EQ(ex.nodes.size(), 1u);
   const auto& f = ex.nodes[0].filters;
+  const std::vector<std::string> order{"NodeUnschedulable", "NodeResourcesFit", "NodeSelector", "TaintToleration",
+                                       "PodAntiAffinity"};
+  ASSERT_EQ(f.size(), order.size());
+  for (std::size_t i = 0; i < order.size(); ++i) EXPECT_EQ(f[i].plugin, order[i]);
   EXPECT_EQ(f[0].reason, "node is cordoned");
-  EXPECT_EQ(f[1].reason, "taint dedicated=gpu not tolerated");
+  EXPECT_EQ(f[1].reason, "needs 2000m CPU / 2048Mi, free 1000m CPU / 1024Mi");
   EXPECT_EQ(f[2].reason, "label disk=ssd missing");
-  EXPECT_EQ(f[3].reason, "needs 2000m CPU / 2048Mi, free 1000m CPU / 1024Mi");
+  EXPECT_EQ(f[3].reason, "taint dedicated=gpu not tolerated");
   EXPECT_TRUE(f[4].passed);
   EXPECT_FALSE(ex.chosen);
 }
