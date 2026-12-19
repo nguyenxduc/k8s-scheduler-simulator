@@ -1,5 +1,7 @@
+#include "ksim/cluster_state.hpp"
 #include "ksim/config.hpp"
 #include "ksim/kube_mapping.hpp"
+#include "ksim/plugins.hpp"
 
 #include <gtest/gtest.h>
 
@@ -50,7 +52,7 @@ TEST(KubeMapping, Node) {
   EXPECT_EQ(n.spec.labels.at("zone"), "eu-west-1a");
   ASSERT_EQ(n.spec.taints.size(), 2u);  // PreferNoSchedule dropped
   EXPECT_EQ(n.spec.taints[0], (KeyValue{"dedicated", "gpu"}));
-  EXPECT_EQ(n.spec.taints[1].key, "node.kubernetes.io/unreachable");
+  EXPECT_EQ(n.spec.taints[1].key, "node.kubernetes.io/unreachable:NoExecute");  // the effect travels in the key
 }
 
 TEST(KubeMapping, Pod) {
@@ -63,10 +65,11 @@ TEST(KubeMapping, Pod) {
   EXPECT_EQ(p.pod.requests.cpu_m, 1000);  // init container (1000m) beats 250m + 100m
   EXPECT_EQ(p.pod.requests.mem_mib, 320);  // 256 + 64 beats init 128
   EXPECT_EQ(p.pod.node_selector.at("disk"), "ssd");
-  ASSERT_EQ(p.pod.tolerations.size(), 3u);
-  EXPECT_EQ(p.pod.tolerations[0], (KeyValue{"dedicated", "gpu"}));
-  EXPECT_EQ(p.pod.tolerations[1], (KeyValue{"node.kubernetes.io/unreachable", "*"}));
-  EXPECT_EQ(p.pod.tolerations[2], (KeyValue{"*", "*"}));
+  ASSERT_EQ(p.pod.tolerations.size(), 4u);
+  EXPECT_EQ(p.pod.tolerations[0], (KeyValue{"dedicated", "gpu"}));  // effect NoSchedule
+  EXPECT_EQ(p.pod.tolerations[1], (KeyValue{"node.kubernetes.io/unreachable", "*"}));  // no effect: both
+  EXPECT_EQ(p.pod.tolerations[2], (KeyValue{"node.kubernetes.io/unreachable:NoExecute", "*"}));
+  EXPECT_EQ(p.pod.tolerations[3], (KeyValue{"*", "*"}));
   ASSERT_TRUE(p.pod.anti_affinity);
   EXPECT_EQ(p.pod.anti_affinity->topology_key, "hostname");
   EXPECT_EQ(p.pod.anti_affinity->match, (KeyValue{"app", "web"}));
@@ -143,4 +146,54 @@ TEST(KubeMapping, PriorityRejectsUnsignedOverflowAndFloats) {
   EXPECT_THROW(map_pod(j), InputError);
   j["spec"]["priority"] = 2147483647u;
   EXPECT_EQ(map_pod(j).pod.priority, INT32_MAX);
+}
+
+// kube-scheduler's TaintToleration filter checks NoSchedule and NoExecute taints; a toleration
+// matches a taint only if its effect is empty or the same.
+TEST(KubeMapping, TolerationEffectMustMatchTaintEffect) {
+  using nlohmann::json;
+  const auto tolerated = [](const json& taint, const json& toleration) {
+    ClusterState s({});
+    const NodeId n = s.add_node(map_node({{"metadata", {{"name", "n"}}}, {"spec", {{"taints", json::array({taint})}}}}).spec, 0);
+    const Pod pod = map_pod({{"metadata", {{"name", "p"}}}, {"spec", {{"tolerations", json::array({toleration})}}}}).pod;
+    return filter_taint_toleration(s, pod, n);
+  };
+  const json not_ready_no_schedule = {{"key", "node.kubernetes.io/not-ready"}, {"effect", "NoSchedule"}};
+  const json not_ready_no_execute = {{"key", "node.kubernetes.io/not-ready"}, {"effect", "NoExecute"}};
+  // Every pod gets this one by default; it must not let pods onto a not-ready node.
+  const json default_toleration = {
+      {"key", "node.kubernetes.io/not-ready"}, {"operator", "Exists"}, {"effect", "NoExecute"}, {"tolerationSeconds", 300}};
+  EXPECT_FALSE(tolerated(not_ready_no_schedule, default_toleration));
+  EXPECT_TRUE(tolerated(not_ready_no_execute, default_toleration));
+
+  const json any_effect = {{"key", "node.kubernetes.io/not-ready"}, {"operator", "Exists"}};
+  EXPECT_TRUE(tolerated(not_ready_no_schedule, any_effect));
+  EXPECT_TRUE(tolerated(not_ready_no_execute, any_effect));
+
+  const json gpu = {{"key", "dedicated"}, {"value", "gpu"}, {"effect", "NoSchedule"}};
+  EXPECT_TRUE(tolerated(gpu, {{"key", "dedicated"}, {"operator", "Equal"}, {"value", "gpu"}, {"effect", "NoSchedule"}}));
+  EXPECT_TRUE(tolerated(gpu, {{"key", "dedicated"}, {"value", "gpu"}}));  // empty effect: every effect
+  EXPECT_FALSE(tolerated(gpu, {{"key", "dedicated"}, {"value", "gpu"}, {"effect", "NoExecute"}}));
+  EXPECT_FALSE(tolerated(gpu, {{"key", "dedicated"}, {"value", "gpu"}, {"effect", "PreferNoSchedule"}}));
+  EXPECT_FALSE(tolerated({{"key", "dedicated"}, {"value", "gpu"}, {"effect", "NoExecute"}},
+                         {{"key", "dedicated"}, {"value", "gpu"}, {"effect", "NoSchedule"}}));
+  EXPECT_TRUE(tolerated(not_ready_no_schedule, {{"operator", "Exists"}}));  // no key, no effect: everything
+}
+
+// Native sidecars (init containers with restartPolicy Always) keep running: Kubernetes adds them
+// to the containers' sum and to every regular init container that starts after them.
+TEST(KubeMapping, SidecarInitContainersAddToRequests) {
+  using nlohmann::json;
+  const auto req = [](const char* cpu, const char* mem) { return json{{"requests", {{"cpu", cpu}, {"memory", mem}}}}; };
+  auto j = load("pod.json");
+  j["spec"]["containers"] = json::array({{{"name", "app"}, {"resources", req("300m", "200Mi")}}});
+  j["spec"]["initContainers"] = json::array({{{"name", "proxy"}, {"restartPolicy", "Always"}, {"resources", req("200m", "100Mi")}},
+                                             {{"name", "migrate"}, {"resources", req("1", "50Mi")}}});
+  // max(app + proxy = 500m / 300Mi, migrate + proxy = 1200m / 150Mi), per resource
+  EXPECT_EQ(map_pod(j).pod.requests, (Resources{1200, 300}));
+
+  // A regular init container that runs before the sidecar does not add it.
+  j["spec"]["initContainers"] = json::array({{{"name", "migrate"}, {"resources", req("1", "50Mi")}},
+                                             {{"name", "proxy"}, {"restartPolicy", "Always"}, {"resources", req("200m", "100Mi")}}});
+  EXPECT_EQ(map_pod(j).pod.requests, (Resources{1000, 300}));
 }

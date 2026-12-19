@@ -117,6 +117,11 @@ const json& sub(const json& o, const char* k) {
   return it == o.end() || it->is_null() ? empty : *it;
 }
 
+// kube-scheduler filters on NoSchedule and NoExecute taints, and a toleration with an effect
+// matches only taints with that effect. The engine matches key and value only, so a NoExecute
+// taint carries its effect in the key; a NoSchedule one keeps the plain key.
+constexpr const char* kNoExecute = ":NoExecute";
+
 constexpr const char* kRequired = "requiredDuringSchedulingIgnoredDuringExecution";
 constexpr const char* kPreferred = "preferredDuringSchedulingIgnoredDuringExecution";
 
@@ -183,7 +188,8 @@ KubeNode map_node(const json& obj) {
     n.spec.schedulable = !spec.value("unschedulable", false);
     for (const auto& t : sub(spec, "taints")) {
       const std::string effect = str(t, "effect");
-      if (effect == "NoSchedule" || effect == "NoExecute") n.spec.taints.push_back({str(t, "key"), str(t, "value")});
+      if (effect == "NoSchedule") n.spec.taints.push_back({str(t, "key"), str(t, "value")});
+      if (effect == "NoExecute") n.spec.taints.push_back({str(t, "key") + kNoExecute, str(t, "value")});
     }
     return n;
   });
@@ -212,18 +218,36 @@ KubePod map_pod(const json& obj) {
       p.pod.priority = it->get<std::int32_t>();
     }
 
-    Resources sum, init_max;
+    // As Kubernetes: native sidecars (init containers with restartPolicy Always) keep running, so
+    // they add to the containers' sum and to every init container that starts after them.
+    Resources sum, init_max, sidecars;
     for (const auto& c : sub(spec, "containers")) sum += parse_resources(sub(sub(c, "resources"), "requests"), true);
     for (const auto& c : sub(spec, "initContainers")) {
-      const Resources r = parse_resources(sub(sub(c, "resources"), "requests"), true);
+      Resources r = parse_resources(sub(sub(c, "resources"), "requests"), true);
+      if (str(c, "restartPolicy") == "Always") {
+        sum += r;
+        sidecars += r;
+        r = sidecars;
+      } else {
+        r += sidecars;
+      }
       init_max = {std::max(init_max.cpu_m, r.cpu_m), std::max(init_max.mem_mib, r.mem_mib)};
     }
     p.pod.requests = {std::max(sum.cpu_m, init_max.cpu_m), std::max(sum.mem_mib, init_max.mem_mib)};
 
     for (const auto& t : sub(spec, "tolerations")) {
-      const std::string key = str(t, "key");
-      if (str(t, "operator") == "Exists") p.pod.tolerations.push_back({key.empty() ? "*" : key, "*"});
-      else p.pod.tolerations.push_back({key, str(t, "value")});
+      const std::string key = str(t, "key"), effect = str(t, "effect");
+      const bool exists = str(t, "operator") == "Exists";
+      const bool no_schedule = effect.empty() || effect == "NoSchedule", no_execute = effect.empty() || effect == "NoExecute";
+      if (exists && key.empty()) {
+        // shortcut: a key-less Exists with one effect tolerates the other effect too here (the
+        // engine's "*" matches every taint); emit per-effect wildcards if that ever matters.
+        if (no_schedule || no_execute) p.pod.tolerations.push_back({"*", "*"});
+        continue;
+      }
+      const std::string value = exists ? "*" : str(t, "value");
+      if (no_schedule) p.pod.tolerations.push_back({key, value});
+      if (no_execute) p.pod.tolerations.push_back({key + kNoExecute, value});
     }
     map_affinity(sub(spec, "affinity"), p);
     return p;
