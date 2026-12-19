@@ -8,7 +8,9 @@ cluster up and down. It is a deterministic discrete-event simulator, so the same
 config always give the same result, for any thread count. Strategies are pluggable, so a
 greedy heuristic and an exact dynamic-programming solver can be run on the same workload
 and compared on cost, utilization, waiting time and decision latency. It replays synthetic
-traces and real Alibaba cluster data, up to 1 million pods on 10,000 nodes.
+traces and real Alibaba cluster data, up to 1 million pods on 10,000 nodes. A local web UI
+(`ksim serve`) explains each decision per node and plugin, follows a real cluster through
+`kubectl proxy`, and runs strategy comparisons in the browser.
 
 Every number below comes from a command listed in [docs/results.md](docs/results.md).
 
@@ -77,6 +79,67 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
 - Resources are CPU and memory only, as integers (millicores, MiB). There is no floating point in any scheduling decision.
 
+## Web UI
+
+`ksim serve` starts a local web app at http://localhost:3000. It is inspired by
+[kube-scheduler-simulator](https://github.com/kubernetes-sigs/kube-scheduler-simulator), but
+it is not a clone: that tool runs the real kube-scheduler on a fake cluster, while ksim runs its
+own C++ engine, and its point is comparing algorithms, cost and trace replay.
+
+```bash
+build/release/apps/ksim serve            # http://localhost:3000, bound to 127.0.0.1
+```
+
+Run it from the repository root: it reads the page from `./web` and the default cluster from
+`./examples`.
+
+Flags: `--port N` (default 3000), `--host ADDR` (default `127.0.0.1`), `--web-dir DIR`
+(default `web`), `--kube-proxy URL` (start live sync at once), `--cluster FILE` (node types,
+default `examples/cluster.json`), `--strategy FILE`. The front end is plain HTML, CSS and
+JavaScript in `web/`, with no build step and no CDN.
+
+**Playground tab.** Add nodes and pods, then press Schedule or Explain. The explanation table
+has one row per node: every filter (pass, or the reason it failed), every score plugin (raw
+score × weight), the total, and the chosen node. Preemption shows its victims. Each pod keeps
+its last 20 attempts. You can change the strategy, export or import a snapshot, and load a
+`kubectl get nodes,pods -o json` file.
+
+![Playground tab](docs/img/ui-playground.png)
+
+**Simulate tab.** Pick a trace (the bundled sample, the Alibaba sample, or up to 100,000 generated pods), a starting
+cluster and strategies. The run is a background job with progress and Cancel. The result is the
+`ksim compare` table and two charts: CPU allocated and pending pods over time.
+
+![Simulate tab](docs/img/ui-simulate.png)
+
+### Live sync with a real cluster
+
+ksim never reads kubeconfig, certificates or tokens. `kubectl proxy` does authentication and
+TLS, and ksim sends it only `GET` list and watch requests. It never writes to the cluster.
+
+1. Start a proxy: `kubectl proxy --port 8001`.
+2. Start ksim: `build/release/apps/ksim serve --kube-proxy http://127.0.0.1:8001`, or press
+   Connect in the Live sync panel.
+3. Real nodes and pods appear as read-only `live` objects. Watch events update them within
+   about a second.
+4. Add what-if nodes and pods on top and schedule them. They exist only in ksim.
+
+To try it on a throwaway cluster, `tools/kind-demo.sh` creates a `kind` cluster (1
+control-plane + 3 workers, one labelled `disk=ssd`, one tainted `dedicated=batch:NoSchedule`)
+with two deployments, and prints the two commands above. Delete it afterwards with
+`kind delete cluster --name ksim-demo`.
+
+![Live sync with a kind cluster](docs/img/ui-live.png)
+
+**ksim vs kube-scheduler.** When sync first sees a real pod Pending, ksim records where it
+would place the pod: `kube-default` with default weights, on the live objects only. When the
+real scheduler binds the pod, the status bar counts agreement: the same node, and a tie (ksim
+gives the real node the same score as its own pick). Disagreements are listed and expected. The
+real scheduler has plugins ksim lacks (topology spread, inter-pod affinity, image locality),
+breaks ties at random and samples nodes on large clusters. Rules ksim does not model, such as
+node affinity, are listed in the Live sync panel as ignored. Agreement measured on a kind
+cluster: [docs/results.md](docs/results.md#live-sync-end-to-end-kind).
+
 ## Run with Docker
 
 Needs only Docker. The image builds in about a minute and runs as a non-root user.
@@ -91,12 +154,40 @@ docker run --rm -v "$PWD/results:/app/results" ksim run --cluster examples/clust
        --trace examples/sample-trace.csv --strategy examples/strategy-default.json --out results/default
 
 docker run --rm --entrypoint ksim_bench ksim   # micro-benchmarks
+
+docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
 ```
+
+In the container `ksim serve` must listen on `0.0.0.0` for Docker's port mapping to reach it;
+`-p 127.0.0.1:3000:3000` still publishes it on the host's loopback only. Map the same port
+number on both sides: the server accepts only `localhost`, `127.0.0.1` or `[::1]` with its own
+port in the `Host` header.
+
+**Live sync from Docker.** Running ksim natively next to `kubectl proxy` is the recommended
+path. From a container, the one path tested (Docker Desktop on Windows, `kubectl proxy` in
+WSL2 Ubuntu 24.04) is:
+
+```bash
+kubectl proxy --port 8001 --accept-hosts='^host\.docker\.internal$'
+docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0 \
+       --kube-proxy http://host.docker.internal:8001
+```
+
+How it gets there: Docker Desktop routes `host.docker.internal` to the Windows host, and WSL2
+forwards the host's `localhost:8001` to the proxy. The proxy still listens on 127.0.0.1 only.
+Without `--accept-hosts` it rejects the request's `Host: host.docker.internal` with
+`403 Forbidden`, and the Live sync panel shows `node list: HTTP 403`. The flag replaces the
+default allow-list (`localhost`, `127.0.0.1`, `[::1]`), so this proxy then serves only that
+name; native ksim needs its own proxy on another port. **What it exposes:** every container on
+that Docker Desktop can now reach the proxy and act on the cluster with your credentials, not
+just ksim. Stop the proxy when you are done. `--network host` did not work there: on Docker
+Desktop the container shares the Docker VM's network, not the WSL distribution's, so its
+127.0.0.1:8001 is not the proxy.
 
 ## Quick start
 
 Needs a C++20 compiler (GCC 13, Clang 17, or MSVC 2022), CMake ≥ 3.24 and Ninja.
-Dependencies (nlohmann/json, GoogleTest, Google Benchmark) are fetched by CMake.
+Dependencies (nlohmann/json, cpp-httplib, GoogleTest, Google Benchmark) are fetched by CMake.
 
 ```bash
 cmake --preset release && cmake --build --preset release
@@ -116,6 +207,9 @@ $K compare --cluster examples/cluster.json --trace examples/real-sample.csv \
 
 # micro-benchmarks
 build/release/bench/ksim_bench
+
+# web UI at http://localhost:3000 (see "Web UI" above)
+$K serve
 ```
 
 A strategy file picks the placement (`kube-default`, `first-fit`, `best-fit`, `ffd-batch`),
@@ -127,12 +221,13 @@ nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemptio
 
 ## Testing
 
-`ctest --preset debug` runs 136 tests.
+`ctest --preset debug` runs 241 tests.
 
 - **Brute-force checks:** the preemption DP, the packing DP and the autoscaler cover DP are each compared against exhaustive search on hundreds of random small cases.
 - **Invariants:** with `--check-invariants` (on in most simulator tests), `ClusterState` re-checks after every simulated instant that node allocations equal the sum of their pods' requests, no node is over capacity, and every running pod is on a live node.
 - **Determinism:** the same trace gives a byte-identical `summary.json` (wall-clock fields excluded) across repeated runs and across 1 and 8 threads.
 - **Edge cases:** oversized pods terminate instead of retrying forever, node failures requeue pods and ignore their stale finish events, malformed input files fail with the file and line, and empty traces produce a valid summary.
-- **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded tests, and MSVC with `/W4 /WX`.
+- **Live sync and HTTP API:** sync runs against an in-process fake Kubernetes API server (list, chunked watch, bookmarks, `410 Gone` then relist, dropped connections) and asserts that only `GET` was sent. API tests start the server on an ephemeral port and check each endpoint's success and error paths, including malformed and oversized bodies.
+- **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded, sync, server and playground tests, MSVC with `/W4 /WX`, and a Docker job that builds the image, runs the comparison, then starts `ksim serve` in the container and requests `/api/state`.
 
 Design notes: [the spec](docs/superpowers/specs/2026-12-18-k8s-scheduler-simulator-design.md).

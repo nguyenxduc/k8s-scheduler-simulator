@@ -65,7 +65,7 @@ jobs:
           key: deps-tsan-${{ hashFiles('CMakeLists.txt') }}
       - run: cmake --preset tsan
       - run: cmake --build --preset tsan
-      - run: ctest --preset tsan -R "ThreadPool|Deterministic"
+      - run: ctest --preset tsan -R "ThreadPool|Deterministic|KubeSync|Server|Playground"
 
   windows:
     runs-on: windows-2022
@@ -86,3 +86,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t ksim .
       - run: docker run --rm ksim
+      - name: serve smoke test
+        run: |
+          docker run -d --name ksim-serve -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:3000/api/state && break; sleep 1; done
+          curl --fail http://127.0.0.1:3000/api/state
+          curl --fail -o /dev/null http://127.0.0.1:3000/
+      - if: always()
+        run: docker logs ksim-serve || true; docker rm -f ksim-serve || true

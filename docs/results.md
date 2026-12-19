@@ -134,3 +134,43 @@ Rounded or computed from the raw numbers above:
 | first-fit 20% cheaper than kube-default on the real trace | (13947.57 − 11192.90) / 13947.57 |
 | parallel score 4.1× at 8 threads | 240 µs / 58.8 µs (`BM_ScheduleOne`) |
 | scale run 960 s, p99 2.7 ms | `run wall=959.68s`, `decision_us_p99: 2686` |
+
+## Live sync end-to-end (kind)
+
+Run on 2026-12-20 on the machine above: Docker Desktop (engine 28.5.2) with WSL2 integration, kind v0.33.0 (node image `kindest/node:v1.37.0`), kubectl v1.34.1. ksim was the debug build (`build/debug/apps/ksim`), run natively in WSL next to the proxy.
+
+```
+tools/kind-demo.sh
+kubectl --context kind-ksim-demo proxy --port 8001
+ksim serve --kube-proxy http://127.0.0.1:8001
+```
+
+The cluster: 4 nodes of 16 CPU / 15,753,408 KiB allocatable each (kind nodes report the whole host). `ksim-demo-worker` has `disk=ssd`, `ksim-demo-worker3` has `dedicated=batch:NoSchedule`, the control plane keeps its own `NoSchedule` taint. Deployments: `web` (2 replicas, 100m / 64Mi, node selector `disk=ssd`) and `cache` (2 replicas, 250m / 256Mi, required anti-affinity on `app=cache` per hostname). The 25 example nodes `ksim serve` loads at start were cleared with Reset first, so only live objects were present.
+
+State changes were timed by polling `/api/state` every 100 ms from a script started about 1 s before each `kubectl` command, so each time below includes that second and the kubectl call itself.
+
+| Step | Observed in ksim |
+|---|---|
+| start | sync `watching` at the first check, 2 s after start: 4 nodes, 19 pods, resource version 745. 10 rules listed as ignored: `nodeAffinity` on the 8 kindnet and kube-proxy pods, preferred pod anti-affinity on the 2 coredns pods |
+| `kubectl scale deploy/web --replicas=6` | 4 new pods at t+1.07 s, already bound to `ksim-demo-worker`. The real scheduler bound them within one poll interval, so the Pending state was never visible in a poll. Sync did see each pod Pending first: all 4 have a prediction. Agreement 4/4 exact, 4/4 tie (only one feasible node) |
+| `kubectl scale deploy/cache --replicas=3` | the third pod stays Pending in Kubernetes and in ksim. ksim predicts no feasible node (anti-affinity rules out the two untainted workers; the other two nodes are tainted). Not counted in agreement, since the real scheduler never binds it |
+| 8-replica deployment `spread` (500m / 512Mi, no constraints; applied by hand, not in the script) | 8 predictions: 4 exact, 4 disagreements. Details below |
+| `kubectl cordon ksim-demo-worker2` | node shown as cordoned at t+0.79 s, with the `node.kubernetes.io/unschedulable` taint Kubernetes adds |
+| `kubectl delete pod spread-…-6q66w` | the replacement pod appeared at t+1.18 s (predicted and bound on `ksim-demo-worker`, agree); the deleted pod disappeared at t+1.50 s, when its `DELETED` event arrived after graceful termination |
+| what-if pod in the UI (2000m / 1024 MiB, tolerates `dedicated=batch`), then Schedule | bound in ksim only, on `ksim-demo-worker3`: score 187 vs 166 for `ksim-demo-worker`; control plane failed TaintToleration, `ksim-demo-worker2` failed NodeUnschedulable and TaintToleration (cordoned) |
+| `kubectl scale deploy/web --replicas=7` | 1 more pod, agree |
+
+Final count in the status bar: **10/14 agree, 10/14 within a tie.** All 4 disagreements are pods of the unconstrained `spread` deployment, the only workload with a real choice between two nodes (`ksim-demo-worker` and `ksim-demo-worker2`). Score columns are ksim's kube-default total (LeastAllocated + BalancedAllocation, weight 1 each):
+
+| Pod | ksim node (score) | Real node (ksim's score for it) |
+|---|---|---|
+| spread-…-mxpcn | worker2 (192) | worker (191) |
+| spread-…-6q66w | worker (191) | worker2 (189) |
+| spread-…-7z8hr | worker2 (189) | worker (188) |
+| spread-…-pph5v | worker (188) | worker2 (185) |
+
+Both schedulers split the 8 pods 4 and 4 between the two workers; they differ on which pod went where. In each disagreement the two nodes were 1 to 3 points apart out of about 190. The cause was not established. Candidates: the order in which the real scheduler took the 8 pods may differ from the order sync saw them; and the real scheduler has scoring ksim lacks (default PodTopologySpread, ImageLocality) and normalizes scores differently. Note that agreement is cumulative: the deleted pod 6q66w stays in the count.
+
+**Docker-to-proxy path.** Tested from the `ksim` image with a second proxy, `kubectl proxy --port 8002 --accept-hosts='^host\.docker\.internal$'`, and `docker run -p 127.0.0.1:3001:3001 ksim serve --host 0.0.0.0 --port 3001 --kube-proxy http://host.docker.internal:8002` (other ports than the README because the native run held 8001 and 3000). Sync reached `watching` with 4 nodes and 32 pods, and saw the `web` scale to 7. Against the default proxy (no `--accept-hosts`) it stayed `reconnecting` with `node list: HTTP 403; pod list: HTTP 403`. With `--network host` and `--kube-proxy http://127.0.0.1:8001`, `curl http://127.0.0.1:3001/api/state` from WSL got no response: the container's loopback is the Docker Desktop VM's, where the open ports were 6550 and 8080, not the WSL proxy.
+
+The UI screenshot `docs/img/ui-live.png` was taken during this run, before the scale to 7 (so it shows 9/13). Its explanation table is a second what-if pod, `what-if-big` (6000m / 8192 MiB, tolerates `dedicated=batch`): `ksim-demo-worker3` 140 vs `ksim-demo-worker` 126. The kind cluster was deleted afterwards.

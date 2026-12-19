@@ -164,6 +164,9 @@ function renderStatus(s) {
 
 document.addEventListener("DOMContentLoaded", () => {
   initTabs();
+  // The status bar is fixed and grows when Disagreements opens: pad the page so nothing stays hidden under it.
+  const bar = document.querySelector("footer.status");
+  new ResizeObserver(() => { document.body.style.paddingBottom = bar.offsetHeight + "px"; }).observe(bar);
   onState(renderStatus);
   pollLoop();
 });
