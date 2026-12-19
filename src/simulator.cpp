@@ -4,6 +4,7 @@
 #include "ksim/plugins.hpp"
 #include "ksim/thread_pool.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <stdexcept>
@@ -64,10 +65,18 @@ Summary Simulator::run() {
   }
 
   SimTime last_t = 0;
+  SimTime last_arrival = 0;
+  for (const Pod& pod : input_.pods) last_arrival = std::max(last_arrival, pod.arrival_ms);
+  double reported = 0;
   // Idle checks only remove nodes and never create work: once they are all that is left, the
   // workload is over and the run ends, so an empty tail is not billed or averaged in.
   while (events_.size() > idle_checks_queued_) {
+    if (options_.cancel && options_.cancel->load(std::memory_order_relaxed)) throw Cancelled();
     const SimTime t = events_.top().time;
+    if (options_.on_progress && last_arrival > 0) {
+      const double p = std::min(1.0, static_cast<double>(t) / static_cast<double>(last_arrival));
+      if (p >= reported + 0.01) options_.on_progress(reported = p);
+    }
     sample_until(t);
     metrics_.accumulate(t - last_t, state_.total_allocated(), state_.total_allocatable());
     last_t = t;
@@ -86,6 +95,7 @@ Summary Simulator::run() {
     }
   }
 
+  if (options_.on_progress) options_.on_progress(1.0);
   const double wall_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
   return metrics_.finish(state_, last_t, wall_ms);

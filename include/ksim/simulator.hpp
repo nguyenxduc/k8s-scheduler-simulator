@@ -9,6 +9,8 @@
 #include "ksim/scheduling_queue.hpp"
 #include "ksim/trace.hpp"
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <set>
 #include <vector>
@@ -21,8 +23,15 @@ struct SimInput {
   std::vector<NodeEvent> node_events;
 };
 
+// Thrown by Simulator::run when SimOptions::cancel was set.
+struct Cancelled : std::runtime_error {
+  Cancelled() : std::runtime_error("cancelled") {}
+};
+
 struct SimOptions {
   bool check_invariants = false;  // verify ClusterState after every time step (slow; for tests)
+  std::function<void(double)> on_progress = nullptr;  // simulated time / last arrival, 0..1, at most every 1%; 1.0 at the end
+  const std::atomic<bool>* cancel = nullptr;  // checked between event batches
 };
 
 // Discrete-event simulation: a clock jumps from event to event (arrivals, finishes, node
