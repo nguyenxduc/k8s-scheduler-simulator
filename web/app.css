@@ -160,3 +160,6 @@ svg.chart .dot { stroke: #ffffff; stroke-width: 2; }
 .tooltip strong { font-variant-numeric: tabular-nums; }
 .chart-table { margin-top: 0.5rem; }
 .pager { align-items: center; margin-top: 0.3rem; }
+svg.chart .leader { fill: none; stroke: #c2c2c2; stroke-width: 1; }
+svg.chart .endkey { stroke-width: 2; stroke-linecap: round; }
+svg.chart .endlabel { fill: #191919; font-size: 11px; }

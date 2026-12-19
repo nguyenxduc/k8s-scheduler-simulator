@@ -22,7 +22,7 @@ async function api(method, path, body) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
-  if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || ("HTTP " + res.status)), { status: res.status });
   return data;
 }
 

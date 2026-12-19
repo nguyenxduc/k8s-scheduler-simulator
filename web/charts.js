@@ -7,6 +7,7 @@
 const SVGNS = "http://www.w3.org/2000/svg";
 const MIN_MS = 60000, HOUR_MS = 3600000, DAY_MS = 86400000;
 const TABLE_PAGE = 100;
+const LABEL_GAP = 16, LABEL_CHARS = 26;  // end-label spacing (viewBox px) and the longest name drawn in full
 const openTables = new Set();  // chart ids whose table view is open; survives re-renders while a job runs
 
 function svg(tag, attrs, ...children) {
@@ -71,7 +72,9 @@ function fmtDuration(ms) {
 // o: {id, title, series: [{name, color, points: [[time_ms, value], ...]}], yMax (fixed, or null to fit),
 //     integer (y steps are whole numbers), fmtY (tooltip and table values), fmtTick (y axis labels)}
 function lineChart(o) {
-  const W = 640, H = 240, L = 52, R = 18, T = 12, B = 40, pw = W - L - R, ph = H - T - B;
+  // The right margin is the end-label column, sized to the longest name (about 6.3 viewBox px per 11px character).
+  const longest = Math.min(LABEL_CHARS, Math.max(0, ...o.series.map((s) => s.name.length)));
+  const W = 660, H = 240, L = 52, R = Math.max(18, Math.ceil(36 + longest * 6.3)), T = 12, B = 40, pw = W - L - R, ph = H - T - B;
   const grid = [...new Set(o.series.flatMap((s) => s.points.map((p) => p[0])))].sort((a, b) => a - b);
   const tMax = Math.max(1, grid.length ? grid[grid.length - 1] : 0);
 
@@ -101,7 +104,7 @@ function lineChart(o) {
   const xStep = niceStep(tMax / unit, 6);
   for (let i = 0; i * xStep * unit <= tMax + 1e-9; i++) {
     const px = x(i * xStep * unit);
-    root.append(svg("text", { x: px, y: T + ph + 16, class: "tick", "text-anchor": px > W - R - 24 ? "end" : "middle" },
+    root.append(svg("text", { x: px, y: T + ph + 16, class: "tick", "text-anchor": i === 0 ? "start" : px > W - R - 24 ? "end" : "middle" },
       `${+(i * xStep).toFixed(2)} ${uname}`));
   }
   root.append(svg("text", { x: W - R, y: H - 4, class: "tick", "text-anchor": "end" }, "simulated time"));
@@ -111,6 +114,32 @@ function lineChart(o) {
     if (pts.length === 1) root.append(svg("circle", { cx: x(pts[0][0]), cy: y(pts[0][1]), r: 4, fill: s.color }));
     else root.append(svg("polyline", { class: "series", stroke: s.color,
       points: pts.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ") }));
+  }
+
+  // Direct end labels (dataviz: mandatory from 4 series; the light slots need a relief channel). Each name sits in
+  // the column right of the plot, nudged apart where lines end close together, and a hairline leader ties it
+  // back to its line's end dot.
+  const ends = o.series.map((s, k) => {
+    const p = s.points[s.points.length - 1];
+    return p && { s, ex: x(p[0]), ey: y(p[1]), k };
+  }).filter(Boolean).sort((a, b) => a.ey - b.ey || a.k - b.k);
+  ends.forEach((e, i) => { e.ly = Math.max(e.ey, i ? ends[i - 1].ly + LABEL_GAP : T); });
+  for (let i = ends.length - 2; i >= 0; i--) ends[i].ly = Math.min(ends[i].ly, ends[i + 1].ly - LABEL_GAP);
+  if (ends.length) {
+    const last = ends[ends.length - 1];
+    if (last.ly > T + ph + 8) {  // pushed below the plot: shift the whole stack up
+      const up = last.ly - (T + ph + 8);
+      for (const e of ends) e.ly -= up;
+    }
+  }
+  const lx = W - R + 14;
+  for (const e of ends) {
+    const name = e.s.name.length > LABEL_CHARS ? e.s.name.slice(0, LABEL_CHARS - 1) + "…" : e.s.name;
+    root.append(
+      svg("polyline", { class: "leader", points: `${e.ex},${e.ey} ${lx - 4},${e.ly}` }),
+      svg("circle", { cx: e.ex, cy: e.ey, r: 3.5, fill: e.s.color, class: "dot" }),
+      svg("line", { x1: lx, x2: lx + 12, y1: e.ly, y2: e.ly, stroke: e.s.color, class: "endkey" }),
+      svg("text", { x: lx + 17, y: e.ly, class: "endlabel", "dominant-baseline": "middle" }, svg("title", null, e.s.name), name));
   }
 
   const cross = svg("line", { y1: T, y2: T + ph, class: "crosshair" });

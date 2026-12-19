@@ -20,7 +20,8 @@ const COMPARE_COLUMNS = ["strategy", "scheduled", "unschedulable", "preemptions"
   "mem_util", "nodes_peak", "cost_usd", "decision_p99_us", "dp_fallbacks"];
 const UNPRICED_SHOWN = 50;
 
-let simJob = null;      // {id, keys: strategy keys in request order, status: last JobStatus or null}
+let simJob = null;      // {id, keys: strategy keys in request order, status: last JobStatus or null, lost}
+const JOB_KEY = "ksim-simulate-job";  // sessionStorage: {id, keys} of a running job, so a reload can pick it up
 let simTimer = null;
 let simShown = "";      // "state:rows" the table and charts were last drawn for
 
@@ -39,7 +40,8 @@ async function pollJob() {
   clearTimeout(simTimer);
   simTimer = null;
   const job = simJob;
-  if (simBusy || !job || $("simulate").hidden) return;  // resumes when the tab is shown again
+  // Hidden tab: no polling (it resumes when shown), except the first read of a job resumed after a reload.
+  if (simBusy || !job || job.lost || ($("simulate").hidden && job.status)) return;
   if (job.status && job.status.state !== "running") return;
   simBusy = true;
   try {
@@ -47,26 +49,33 @@ async function pollJob() {
     if (simPollError) showMsg($("msg-sim"), "");
     simPollError = false;
   } catch (e) {
-    showMsg($("msg-sim"), e.message, "error");
-    simPollError = true;
+    if (e.status === 404) {  // the server restarted (job ids are per process) or dropped the job: stop polling
+      job.lost = true;
+      showMsg($("msg-sim"), `Job ${job.id} is gone: the server restarted or dropped it. Run the comparison again.`, "error");
+    } else {
+      showMsg($("msg-sim"), e.message, "error");
+      simPollError = true;
+    }
   } finally {
     simBusy = false;
   }
+  if (job.lost || (job.status && job.status.state !== "running")) sessionStorage.removeItem(JOB_KEY);
   if (job !== simJob) return pollJob();  // a new job started meanwhile
   renderJob();
-  if (!job.status || job.status.state === "running") simTimer = setTimeout(pollJob, 700);
+  if (!job.lost && (!job.status || job.status.state === "running")) simTimer = setTimeout(pollJob, 700);
 }
 
 function renderJob() {
   const s = simJob.status;
-  const running = !s || s.state === "running";
+  const running = !simJob.lost && (!s || s.state === "running");
   $("btn-sim-run").disabled = running;
   $("btn-sim-cancel").disabled = !running;
   $("sim-progress").value = s ? s.progress : 0;
   const pct = Math.floor((s ? s.progress : 0) * 100);
   const done = s ? s.rows.length : 0;
   const of = `${done} of ${simJob.keys.length} strategies finished`;
-  $("sim-state").textContent = !s ? "Starting…"
+  $("sim-state").textContent = simJob.lost ? "Job lost"
+    : !s ? "Starting…"
     : s.state === "running" ? (s.progress >= 1 ? `100%, finishing… (${of})` : `Running: ${pct}% (${of})`)
     : s.state === "done" ? `Done: ${of}`
     : s.state === "cancelled" ? `Cancelled (${of})`
@@ -144,6 +153,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       const { id } = await api("POST", "/api/simulate", body);
       simJob = { id, keys, status: null };
+      sessionStorage.setItem(JOB_KEY, JSON.stringify({ id, keys }));
       simShown = null;
       renderJob();
       pollJob();
@@ -152,6 +162,18 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-sim-cancel").addEventListener("click", () => {
     if (simJob) run($("msg-sim"), () => api("DELETE", "/api/jobs/" + encodeURIComponent(simJob.id))).then(pollJob);
   });
+
+  // A job started before a reload is still running on the server: show it again, with Cancel.
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(JOB_KEY));
+    if (saved && typeof saved.id === "string" && Array.isArray(saved.keys) && saved.keys.every(colorOf)) {
+      simJob = { id: saved.id, keys: saved.keys, status: null };
+      renderJob();
+      pollJob();
+    }
+  } catch (e) {
+    sessionStorage.removeItem(JOB_KEY);
+  }
 
   // Poll only while the tab is visible: app.js toggles the panel's hidden attribute.
   new MutationObserver(pollJob).observe($("simulate"), { attributes: true, attributeFilter: ["hidden"] });
