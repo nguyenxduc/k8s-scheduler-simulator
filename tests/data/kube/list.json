@@ -1,0 +1,19 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": {"resourceVersion": ""},
+  "items": [
+    {"apiVersion": "v1", "kind": "Node",
+     "metadata": {"name": "n1", "uid": "u-n1"},
+     "spec": {},
+     "status": {"allocatable": {"cpu": "4", "memory": "16Gi"}}},
+    {"apiVersion": "v1", "kind": "Pod",
+     "metadata": {"name": "done", "namespace": "default", "uid": "u-p1"},
+     "spec": {"nodeName": "n1", "containers": [{"name": "c", "resources": {"requests": {"cpu": "500m"}}}]},
+     "status": {"phase": "Succeeded"}},
+    {"apiVersion": "v1", "kind": "Pod",
+     "metadata": {"name": "waiting", "namespace": "default", "uid": "u-p2"},
+     "spec": {"containers": [{"name": "c", "resources": {"requests": {"memory": "1Gi"}}}]},
+     "status": {"phase": "Pending"}}
+  ]
+}

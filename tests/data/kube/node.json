@@ -1,0 +1,27 @@
+{
+  "apiVersion": "v1",
+  "kind": "Node",
+  "metadata": {
+    "name": "worker-1",
+    "uid": "node-uid-1",
+    "resourceVersion": "12345",
+    "labels": {
+      "kubernetes.io/hostname": "worker-1",
+      "topology.kubernetes.io/zone": "eu-west-1a",
+      "node.kubernetes.io/instance-type": "m5.large"
+    }
+  },
+  "spec": {
+    "unschedulable": true,
+    "taints": [
+      {"key": "dedicated", "value": "gpu", "effect": "NoSchedule"},
+      {"key": "node.kubernetes.io/unreachable", "effect": "NoExecute"},
+      {"key": "soft", "value": "x", "effect": "PreferNoSchedule"}
+    ]
+  },
+  "status": {
+    "capacity": {"cpu": "2", "memory": "8Gi", "pods": "110"},
+    "allocatable": {"cpu": "1930m", "memory": "7900000Ki", "pods": "110"},
+    "conditions": [{"type": "Ready", "status": "True"}]
+  }
+}
