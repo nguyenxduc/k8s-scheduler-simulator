@@ -1,0 +1,11 @@
+.git
+build
+out
+results
+data
+docs
+.omc
+.superpowers
+.vs
+.vscode
+.idea

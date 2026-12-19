@@ -77,6 +77,22 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
 - Resources are CPU and memory only, as integers (millicores, MiB). There is no floating point in any scheduling decision.
 
+## Run with Docker
+
+Needs only Docker. The image builds in about a minute and runs as a non-root user.
+
+```bash
+docker build -t ksim .
+docker run --rm ksim            # four-strategy comparison on the sample trace
+
+# any ksim command; mount a folder to keep the output files
+mkdir -p results
+docker run --rm -v "$PWD/results:/app/results" ksim run --cluster examples/cluster.json \
+       --trace examples/sample-trace.csv --strategy examples/strategy-default.json --out results/default
+
+docker run --rm --entrypoint ksim_bench ksim   # micro-benchmarks
+```
+
 ## Quick start
 
 Needs a C++20 compiler (GCC 13, Clang 17, or MSVC 2022), CMake ≥ 3.24 and Ninja.

@@ -79,3 +79,10 @@ jobs:
       - run: cmake --preset debug
       - run: cmake --build --preset debug
       - run: ctest --preset debug
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ksim .
+      - run: docker run --rm ksim
