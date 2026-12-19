@@ -21,8 +21,9 @@ add_executable(ksim_tests
   test_kube_mapping.cpp
   test_playground.cpp
   test_playground_live.cpp
+  test_kube_sync.cpp
 )
-target_link_libraries(ksim_tests PRIVATE ksim_core ksim_cli GTest::gtest_main)
+target_link_libraries(ksim_tests PRIVATE ksim_core ksim_cli ksim_httplib GTest::gtest_main)
 target_compile_definitions(ksim_tests PRIVATE KSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 ksim_set_warnings(ksim_tests)
 

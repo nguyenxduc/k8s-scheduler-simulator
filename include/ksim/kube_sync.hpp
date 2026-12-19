@@ -1,0 +1,96 @@
+#pragma once
+
+#include "ksim/playground.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace httplib {
+class Client;
+}
+
+namespace ksim {
+
+struct SyncStatus {
+  std::string state;                  // disconnected | listing | watching | reconnecting
+  std::int64_t last_event_wall_ms = 0;  // ms since the Unix epoch; 0 before the first event
+  std::string node_rv, pod_rv;        // last resourceVersion seen per kind
+  std::uint32_t reconnects = 0;       // restarts after a failed list or a dropped watch
+  std::size_t nodes = 0, pods = 0;    // live objects known per kind
+  std::vector<std::string> ignored;   // skipped objects and unsupported rules, last 100 distinct
+};
+
+// Splits a byte stream into complete lines; keeps the partial tail.
+class LineBuffer {
+ public:
+  std::vector<std::string> feed(std::string_view bytes);
+
+ private:
+  std::string tail_;
+};
+
+// Follows a real cluster through `kubectl proxy` (plain HTTP): list-then-watch, one thread for
+// nodes and one for pods, feeding the playground's live objects. Sends GET only and never
+// touches credentials. A KubeSync runs once: start() after stop() does nothing.
+class KubeSync {
+ public:
+  // proxy_url is "http://host:port" (a trailing '/' is allowed); anything else throws InputError.
+  KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff = std::chrono::seconds(1));
+  ~KubeSync();  // stops and joins
+  KubeSync(const KubeSync&) = delete;
+  KubeSync& operator=(const KubeSync&) = delete;
+
+  void start();  // two threads: nodes, pods
+  void stop();   // returns once both threads have exited; drops all live objects. Idempotent.
+  SyncStatus status() const;
+
+ private:
+  enum Kind { kNodes = 0, kPods = 1 };
+  enum class WatchEnd { Gone, Dropped };
+
+  void run(Kind k);
+  bool list(Kind k, std::string& rv);  // false on failure
+  WatchEnd watch(Kind k, std::string& rv);
+  bool apply_line(Kind k, const std::string& line, std::string& rv, WatchEnd& end);  // false: end the stream
+  void set_state(Kind k, const char* state);
+  void set_rv(Kind k, const std::string& rv);
+  void set_count(Kind k, std::size_t n);
+  void ignore(std::string what);
+  void sleep_backoff(std::chrono::milliseconds d);  // wakes early on stop()
+
+  Playground& pg_;
+  std::string host_;
+  int port_ = 0;
+  std::chrono::milliseconds initial_backoff_;
+  std::array<std::unique_ptr<httplib::Client>, 2> clients_;
+  std::array<std::thread, 2> threads_;
+  // Each index is touched only by its own thread.
+  std::array<std::chrono::milliseconds, 2> backoff_;
+  std::array<std::unordered_set<std::string>, 2> known_;  // live uids per kind
+
+  std::mutex control_mu_;  // serializes start() and stop()
+  mutable std::mutex mu_;  // guards everything below; never held across network I/O
+  std::condition_variable cv_;
+  bool started_ = false;
+  std::atomic<bool> stopping_{false};  // also read without mu_ by the stream callbacks
+  int exited_ = 0;                     // threads that have left run()
+  std::array<const char*, 2> state_{"disconnected", "disconnected"};
+  std::array<std::string, 2> rv_;
+  std::array<std::size_t, 2> count_{0, 0};
+  std::int64_t last_event_wall_ms_ = 0;
+  std::uint32_t reconnects_ = 0;
+  std::deque<std::string> ignored_;
+};
+
+}  // namespace ksim

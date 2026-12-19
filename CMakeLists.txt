@@ -15,6 +15,20 @@ FetchContent_Declare(nlohmann_json
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
+# Header-only, HTTP only. SOURCE_SUBDIR has no CMakeLists.txt, so MakeAvailable only downloads:
+# the library's own CMakeLists.txt would pick up OpenSSL, zlib or brotli when installed.
+FetchContent_Declare(httplib
+  URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.72.0.tar.gz
+  URL_HASH SHA256=9de44ef21c61ed0ab09d2f3d3ee31fb3d51b7c2926c6da4623f409df8ba2f510
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  SOURCE_SUBDIR header-only)
+FetchContent_MakeAvailable(httplib)
+find_package(Threads REQUIRED)
+add_library(ksim_httplib INTERFACE)
+# SYSTEM: its warnings must not fail our -Werror build. On MSVC it links ws2_32 by #pragma.
+target_include_directories(ksim_httplib SYSTEM INTERFACE ${httplib_SOURCE_DIR})
+target_link_libraries(ksim_httplib INTERFACE Threads::Threads)
+
 # Warnings as errors on our own targets only, never on fetched dependencies.
 function(ksim_set_warnings target)
   if(MSVC)
@@ -44,9 +58,10 @@ add_library(ksim_core STATIC
   src/autoscaler.cpp
   src/kube_mapping.cpp
   src/playground.cpp
+  src/kube_sync.cpp
 )
 target_include_directories(ksim_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(ksim_core PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(ksim_core PUBLIC nlohmann_json::nlohmann_json PRIVATE ksim_httplib)
 ksim_set_warnings(ksim_core)
 
 add_subdirectory(apps)

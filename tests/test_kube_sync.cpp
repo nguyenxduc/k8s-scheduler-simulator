@@ -1,0 +1,255 @@
+#include "ksim/kube_sync.hpp"
+
+#include "fake_kube_api.hpp"
+#include "ksim/config.hpp"
+#include "ksim/playground.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace ksim;
+using ksim::test::FakeKubeApi;
+using nlohmann::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+ClusterConfig no_nodes() {
+  ClusterConfig c;
+  NodeType t;
+  t.name = "small";
+  t.allocatable = {4000, 16384};
+  t.hourly_cost_cents = 20;
+  c.node_types.push_back(t);
+  return c;
+}
+
+json node_json(const std::string& uid, const std::string& name, const std::string& rv, const std::string& cpu = "4") {
+  return {{"kind", "Node"},
+          {"metadata", {{"uid", uid}, {"name", name}, {"resourceVersion", rv}}},
+          {"status", {{"allocatable", {{"cpu", cpu}, {"memory", "8Gi"}}}}}};
+}
+
+json pod_json(const std::string& uid, const std::string& name, const std::string& rv,
+              std::optional<std::string> node = std::nullopt) {
+  json spec = {{"containers", json::array({{{"name", "c"}, {"resources", {{"requests", {{"cpu", "100m"}, {"memory", "64Mi"}}}}}}})}};
+  if (node) spec["nodeName"] = *node;
+  return {{"kind", "Pod"},
+          {"metadata", {{"uid", uid}, {"name", name}, {"namespace", "default"}, {"resourceVersion", rv}}},
+          {"spec", spec},
+          {"status", {{"phase", node ? "Running" : "Pending"}}}};
+}
+
+template <class F>
+bool eventually(F f, std::chrono::milliseconds timeout = 3s) {
+  const auto end = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < end) {
+    if (f()) return true;
+    std::this_thread::sleep_for(2ms);
+  }
+  return f();
+}
+
+// Names of live objects in the playground (pods are "namespace/name").
+std::set<std::string> live(const Playground& pg, const char* kind) {
+  std::set<std::string> out;
+  const json s = pg.state_json();  // keep the temporary alive for the loop
+  for (const json& o : s[kind]) {
+    if (o["origin"] == "live") out.insert(o["name"].get<std::string>());
+  }
+  return out;
+}
+
+std::int64_t node_cpu(const Playground& pg, const std::string& name) {
+  const json s = pg.state_json();
+  for (const json& n : s["nodes"]) {
+    if (n["name"] == name) return n["allocatable"]["cpu_m"].get<std::int64_t>();
+  }
+  return -1;
+}
+
+// A fake with one node and one pod listed at version 10, and a sync watching both.
+struct Fixture {
+  FakeKubeApi api;
+  Playground pg{no_nodes(), StrategyConfig{}};
+  std::optional<KubeSync> sync;
+
+  Fixture() {
+    api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
+    api.set_list("pods", {pod_json("p1", "pod-1", "10", "node-1")}, "10");
+  }
+  void start() {
+    sync.emplace(pg, api.url(), 5ms);
+    sync->start();
+    ASSERT_TRUE(eventually([&] { return api.watches("nodes") == 1 && api.watches("pods") == 1; }));
+    ASSERT_TRUE(eventually([&] { return sync->status().state == "watching"; }));
+  }
+};
+
+}  // namespace
+
+TEST(LineBufferTest, SplitsAcrossChunksAndJoinsMany) {
+  LineBuffer b;
+  const std::string event = R"({"type":"ADDED","object":{"metadata":{"name":"a"}}})";
+  EXPECT_TRUE(b.feed(event.substr(0, 10)).empty());
+  EXPECT_TRUE(b.feed(event.substr(10, 20)).empty());
+  EXPECT_EQ(b.feed(event.substr(30) + "\n"), std::vector<std::string>{event});
+
+  EXPECT_EQ(b.feed("one\ntwo\nthree\n"), (std::vector<std::string>{"one", "two", "three"}));
+  EXPECT_EQ(b.feed("four\nfi"), std::vector<std::string>{"four"});
+  EXPECT_EQ(b.feed("ve\n"), std::vector<std::string>{"five"});
+  EXPECT_TRUE(b.feed("").empty());
+}
+
+TEST(KubeSyncTest, ListThenWatchAppliesEvents) {
+  Fixture f;
+  f.start();
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
+  EXPECT_EQ(live(f.pg, "pods"), std::set<std::string>{"default/pod-1"});
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("pods"), "/api/v1/pods?watch=true&resourceVersion=10&allowWatchBookmarks=true");
+
+  const std::uint64_t v0 = f.pg.version();
+  // Review Focus 1: one event over three chunks, then several events in one chunk.
+  const std::string added = json{{"type", "ADDED"}, {"object", node_json("n2", "node-2", "11")}}.dump() + "\n";
+  f.api.push("nodes", added.substr(0, 7));
+  std::this_thread::sleep_for(20ms);
+  f.api.push("nodes", added.substr(7, 40));
+  std::this_thread::sleep_for(20ms);
+  f.api.push("nodes", added.substr(47));
+  f.api.push("nodes", json{{"type", "MODIFIED"}, {"object", node_json("n1", "node-1", "12", "8")}}.dump() + "\n" +
+                          json{{"type", "ADDED"}, {"object", node_json("n3", "node-3", "13")}}.dump() + "\n" +
+                          json{{"type", "DELETED"}, {"object", node_json("n3", "node-3", "14")}}.dump() + "\n");
+  f.api.push_event("pods", "ADDED", pod_json("p2", "pod-2", "15"));
+  f.api.push_event("pods", "DELETED", pod_json("p1", "pod-1", "16", "node-1"));
+
+  ASSERT_TRUE(eventually([&] {
+    return live(f.pg, "nodes") == std::set<std::string>{"node-1", "node-2"} &&
+           live(f.pg, "pods") == std::set<std::string>{"default/pod-2"} && node_cpu(f.pg, "node-1") == 8000 &&
+           f.sync->status().node_rv == "14";
+  }));
+  std::this_thread::sleep_for(30ms);
+  EXPECT_EQ(f.pg.version(), v0 + 6) << "each event applied exactly once";
+  const SyncStatus s = f.sync->status();
+  EXPECT_EQ(s.state, "watching");
+  EXPECT_EQ(s.node_rv, "14");
+  EXPECT_EQ(s.pod_rv, "16");
+  EXPECT_EQ(s.nodes, 2u);
+  EXPECT_EQ(s.pods, 1u);
+  EXPECT_EQ(s.reconnects, 0u);
+  EXPECT_GT(s.last_event_wall_ms, 0);
+  EXPECT_EQ(f.pg.check_invariants(), std::nullopt);
+
+  f.sync->stop();
+  EXPECT_TRUE(live(f.pg, "nodes").empty());
+  EXPECT_TRUE(live(f.pg, "pods").empty());
+  EXPECT_EQ(f.sync->status().state, "disconnected");
+}
+
+TEST(KubeSyncTest, BookmarkUpdatesVersionOnly) {
+  Fixture f;
+  f.start();
+  const std::uint64_t v0 = f.pg.version();
+  f.api.push_event("nodes", "BOOKMARK", {{"kind", "Node"}, {"metadata", {{"resourceVersion", "50"}}}});
+  ASSERT_TRUE(eventually([&] { return f.sync->status().node_rv == "50"; }));
+  EXPECT_EQ(f.pg.version(), v0);
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
+  EXPECT_EQ(f.sync->status().pod_rv, "10");
+}
+
+TEST(KubeSyncTest, GoneTriggersRelist) {
+  Fixture f;
+  f.start();
+
+  // An ERROR event with code 410: relist and reconcile.
+  f.api.set_list("nodes", {node_json("n2", "node-2", "20")}, "20");
+  f.api.push_event("nodes", "ERROR", {{"kind", "Status"}, {"status", "Failure"}, {"reason", "Expired"}, {"code", 410}});
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
+  EXPECT_EQ(f.api.lists("nodes"), 2u);
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true");
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-2"});
+
+  // HTTP 410 on the watch request: relist too.
+  f.api.set_list("nodes", {node_json("n3", "node-3", "30")}, "30");
+  f.api.gone_next_watch("nodes");
+  f.api.drop_watch("nodes");
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 4; }));
+  EXPECT_EQ(f.api.lists("nodes"), 3u);
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=30&allowWatchBookmarks=true");
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-3"});
+  EXPECT_EQ(f.api.lists("pods"), 1u) << "the other kind does not relist";
+  EXPECT_EQ(live(f.pg, "pods"), std::set<std::string>{"default/pod-1"});
+  EXPECT_EQ(f.sync->status().node_rv, "30");
+}
+
+TEST(KubeSyncTest, DroppedConnectionReconnectsFromLastVersion) {
+  Fixture f;
+  f.start();
+  f.api.push_event("nodes", "ADDED", node_json("n2", "node-2", "15"));
+  ASSERT_TRUE(eventually([&] { return f.sync->status().node_rv == "15"; }));
+  f.api.drop_watch("nodes");
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=15&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.lists("nodes"), 1u) << "no relist after a dropped connection";
+  EXPECT_EQ(f.sync->status().reconnects, 1u);
+  EXPECT_EQ(live(f.pg, "nodes"), (std::set<std::string>{"node-1", "node-2"}));
+}
+
+TEST(KubeSyncTest, OnlyGetRequests) {
+  Fixture f;
+  f.start();
+  f.api.push_event("pods", "ADDED", pod_json("p2", "pod-2", "11"));
+  f.api.drop_watch("pods");
+  ASSERT_TRUE(eventually([&] { return f.api.watches("pods") == 2; }));
+  f.sync->stop();
+  const auto log = f.api.log();
+  ASSERT_GE(log.size(), 5u);
+  for (const auto& r : log) EXPECT_EQ(r.method, "GET") << r.target;
+}
+
+TEST(KubeSyncTest, StopJoinsPromptly) {
+  Fixture f;
+  f.start();
+  std::this_thread::sleep_for(50ms);  // let both watches sit idle
+  const auto t0 = std::chrono::steady_clock::now();
+  f.sync->stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 1s);
+  EXPECT_EQ(f.sync->status().state, "disconnected");
+  EXPECT_TRUE(live(f.pg, "nodes").empty());
+  f.sync->stop();  // idempotent
+  const auto t1 = std::chrono::steady_clock::now();
+  f.sync.reset();  // destructor after stop
+  EXPECT_LT(std::chrono::steady_clock::now() - t1, 1s);
+}
+
+TEST(KubeSyncTest, MalformedObjectsAreSkipped) {
+  Fixture f;
+  f.api.set_list("nodes", {node_json("n1", "node-1", "10"), json{{"kind", "Node"}, {"metadata", {{"uid", "bad"}}}}}, "10");
+  f.start();
+  EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
+  f.api.push("nodes", "this is not json\n");
+  f.api.push_event("nodes", "ADDED", {{"kind", "Node"}, {"metadata", {{"uid", "bad2"}, {"resourceVersion", "11"}}}});
+  f.api.push_event("nodes", "ADDED", node_json("n2", "node-2", "12"));
+  ASSERT_TRUE(eventually([&] { return live(f.pg, "nodes") == std::set<std::string>{"node-1", "node-2"}; }));
+  const SyncStatus s = f.sync->status();
+  EXPECT_EQ(s.reconnects, 0u);
+  EXPECT_EQ(s.ignored.size(), 3u);
+  EXPECT_EQ(f.api.watches("nodes"), 1u);
+}
+
+TEST(KubeSyncTest, RejectsAnythingButPlainHttpHostPort) {
+  Playground pg(no_nodes(), StrategyConfig{});
+  EXPECT_NO_THROW((KubeSync{pg, "http://127.0.0.1:8001"}));
+  EXPECT_NO_THROW((KubeSync{pg, "http://localhost:8001/"}));
+  for (const char* bad : {"https://127.0.0.1:8001", "127.0.0.1:8001", "http://127.0.0.1:8001/api", "http://127.0.0.1",
+                          "http://:8001", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:80x"}) {
+    EXPECT_THROW((KubeSync{pg, bad}), InputError) << bad;
+  }
+}
