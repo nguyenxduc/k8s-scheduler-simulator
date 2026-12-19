@@ -510,6 +510,25 @@ TEST(ServerTest, DisagreementsCarryPodName) {
   s.post("/api/sync/stop", json::object());
 }
 
+// Stopping a sync that never loaded anything (HTTP 403 from the proxy) must still reach the UI:
+// a poll with the version from before the stop gets the full state, not 304 over a stale status.
+TEST(ServerTest, StopAfterFailedSyncIsNot304) {
+  FakeKubeApi api;
+  api.fail_list_page("nodes", 0, 403);
+  api.fail_list_page("pods", 0, 403);
+  Running s;
+  s.post("/api/sync/start", {{"proxy_url", api.url()}});
+  ASSERT_TRUE(eventually([&] { return s.get("/api/state")["sync"]["state"] == "reconnecting"; }));
+  const auto v = s.get("/api/state")["version"].get<std::uint64_t>();
+  s.post("/api/sync/stop", json::object());
+  auto r = s.cli.Get("/api/state?since=" + std::to_string(v));
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->status, 200);
+  const json st = json::parse(r->body, nullptr, false);
+  ASSERT_TRUE(st.is_object()) << r->body;
+  EXPECT_EQ(st["sync"]["state"], "disconnected");
+}
+
 TEST(ServerTest, ExplainMarksSampledOutNodes) {
   Running s;  // 25 nodes from cluster.json; 80 more makes 105, above the sampling floor of 100
   for (int i = 0; i < 80; ++i) s.post("/api/nodes", {{"type", "small"}});

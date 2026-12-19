@@ -99,7 +99,7 @@ class Playground {
   std::vector<std::string> live_replace_nodes(const std::vector<KubeNode>& nodes);
   std::vector<std::string> live_replace_pods(const std::vector<KubePod>& pods);
   std::vector<std::string> live_replace_all(const KubeList& list);  // nodes, then pods, under one lock
-  void live_clear();  // on sync stop: drops every live object and prediction
+  void live_clear();  // on sync stop: drops every live object and prediction; always bumps version
 
   // Undecided predictions and the last kMaxDisagreements disagreements, sorted by pod uid.
   std::vector<Prediction> predictions() const;

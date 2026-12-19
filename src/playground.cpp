@@ -825,7 +825,6 @@ std::vector<std::string> Playground::live_replace_all(const KubeList& list) {
 
 void Playground::live_clear() {
   std::lock_guard lock(mu_);
-  const bool changed = !live_pods_.empty() || !live_nodes_.empty() || agreement_.decided > 0;
   for (const auto& [uid, lp] : live_pods_) retire_pod(lp.main);
   for (const auto& [uid, ln] : live_nodes_) drop_node(ln.main);  // local pods on them go back to pending
   live_pods_.clear();
@@ -835,7 +834,7 @@ void Playground::live_clear() {
   disagreements_.clear();
   agreement_ = {};
   reset_mirror();
-  if (changed) ++version_;
+  ++version_;  // always: it runs once per sync stop, and the UI must see the sync go away even if nothing loaded
 }
 
 std::vector<Prediction> Playground::predictions() const {

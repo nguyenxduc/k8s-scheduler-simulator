@@ -457,8 +457,8 @@ TEST(PlaygroundLiveTest, LiveCallsBumpVersionOnlyOnChange) {
   EXPECT_TRUE(bumped());
   pg.live_clear();  // forgets p1's decided prediction
   EXPECT_TRUE(bumped());
-  pg.live_clear();
-  EXPECT_TRUE(same());
+  pg.live_clear();  // always bumps: it marks a sync stop, which the UI must see
+  EXPECT_TRUE(bumped());
 }
 
 // A sync that runs for days decides pods without end: only undecided predictions and the last
