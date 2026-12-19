@@ -264,7 +264,7 @@ TEST(PlaygroundLiveTest, AgreementExactAndTie) {
   EXPECT_LT(*pb2.real_node_score, pb2.predicted_score);
 
   pg.live_upsert_pod(kpod("f", "f", 1000, 1024));  // still undecided
-  EXPECT_EQ(pg.predictions().size(), 4u);           // e was bound when first seen
+  EXPECT_EQ(pg.predictions().size(), 3u);           // b, c (disagreements) and f; a agreed, e was bound when first seen
   const Agreement ag = pg.agreement();
   EXPECT_EQ(ag.decided, 3u);
   EXPECT_EQ(ag.exact, 1u);
@@ -406,7 +406,7 @@ TEST(PlaygroundLiveTest, SnapshotImportRefusedWhileConnected) {
   EXPECT_NO_THROW(pg.import_snapshot(snap));
 }
 
-TEST(PlaygroundLiveTest, EveryLiveCallBumpsVersion) {
+TEST(PlaygroundLiveTest, LiveCallsBumpVersionOnlyOnChange) {
   Playground pg(no_nodes(), StrategyConfig{});
   std::uint64_t v = pg.version();
   auto bumped = [&] {
@@ -414,24 +414,71 @@ TEST(PlaygroundLiveTest, EveryLiveCallBumpsVersion) {
     v = pg.version();
     return ok;
   };
+  auto same = [&] { return pg.version() == v; };
   pg.live_upsert_node(knode("u-n1", "n1", 4000, 4096));
+  EXPECT_TRUE(bumped());
+  pg.live_upsert_node(knode("u-n1", "n1", 4000, 4096));  // a status-only node update
+  EXPECT_TRUE(same());
+  pg.live_upsert_node(knode("u-n1", "n1", 8000, 4096));
   EXPECT_TRUE(bumped());
   pg.live_upsert_pod(kpod("p1", "p", 500, 512));
   EXPECT_TRUE(bumped());
+  pg.live_upsert_pod(kpod("p1", "p", 500, 512));  // a status-only MODIFIED: nothing ksim models changed
+  EXPECT_TRUE(same());
   pg.live_upsert_pod(kpod("p1", "p", 500, 512, "n1"));
   EXPECT_TRUE(bumped());
+  pg.live_upsert_pod(kpod("p1", "p", 500, 512, "n1"));
+  EXPECT_TRUE(same());
+  pg.live_replace_nodes({knode("u-n1", "n1", 8000, 4096)});  // a relist that matches
+  EXPECT_TRUE(same());
+  pg.live_replace_pods({kpod("p1", "p", 500, 512, "n1")});
+  EXPECT_TRUE(same());
   pg.live_delete_pod("p1");
   EXPECT_TRUE(bumped());
   pg.live_delete_pod("ghost");
-  EXPECT_TRUE(bumped());
+  EXPECT_TRUE(same());
+  KubePod done = kpod("ghost", "g", 500, 512, "n1");
+  done.phase = "Succeeded";
+  pg.live_upsert_pod(done);  // a finished pod ksim never saw
+  EXPECT_TRUE(same());
   pg.live_delete_node("u-n1");
   EXPECT_TRUE(bumped());
+  pg.live_delete_node("u-n1");
+  EXPECT_TRUE(same());
   pg.live_replace_all({});
+  EXPECT_TRUE(same());
+  pg.live_replace_nodes({});
+  EXPECT_TRUE(same());
+  pg.live_replace_pods({});
+  EXPECT_TRUE(same());
+  pg.live_replace_nodes({knode("u-n1", "n1", 4000, 4096)});
   EXPECT_TRUE(bumped());
   pg.live_replace_nodes({});
   EXPECT_TRUE(bumped());
-  pg.live_replace_pods({});
+  pg.live_clear();  // forgets p1's decided prediction
   EXPECT_TRUE(bumped());
   pg.live_clear();
-  EXPECT_TRUE(bumped());
+  EXPECT_TRUE(same());
+}
+
+// A sync that runs for days decides pods without end: only undecided predictions and the last
+// 500 disagreements are kept, while the agreement counts cover every decided pod.
+TEST(PlaygroundLiveTest, LongChurnKeepsPredictionsBounded) {
+  Playground pg(no_nodes(), StrategyConfig{});
+  pg.live_upsert_node(knode("u-n1", "n1", 4000, 4096));
+  constexpr int kPods = 2000;
+  for (int i = 0; i < kPods; ++i) {
+    const std::string uid = "p" + std::to_string(i);
+    pg.live_upsert_pod(kpod(uid, uid, 100, 100));  // predicted on n1, the only node
+    pg.live_upsert_pod(kpod(uid, uid, 100, 100, i % 2 == 0 ? "n1" : "elsewhere"));  // even: exact, odd: disagree
+    pg.live_delete_pod(uid);
+  }
+  pg.live_upsert_pod(kpod("last", "last", 100, 100));  // undecided
+  const Agreement a = pg.agreement();
+  EXPECT_EQ(a.decided, std::size_t{kPods});
+  EXPECT_EQ(a.exact, std::size_t{kPods / 2});
+  EXPECT_EQ(pg.predictions().size(), 501u) << "the undecided one and the last 500 disagreements";
+  EXPECT_EQ(prediction_of(pg, "p" + std::to_string(kPods - 1)).real_node, "elsewhere");
+  EXPECT_FALSE(prediction_of(pg, "last").real_node.has_value());
+  EXPECT_EQ(pg.check_invariants(), std::nullopt);
 }

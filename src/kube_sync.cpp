@@ -142,7 +142,7 @@ void KubeSync::run(Kind k) {
         set_state(k, "watching");
         const WatchEnd end = watch(k, rv);
         need_list = end == WatchEnd::Gone;  // 410: relist at once, no backoff
-        failed = end == WatchEnd::Dropped;
+        failed = end == WatchEnd::Dropped;  // Closed (a server-side timeout): watch again at once
       }
     } catch (const std::exception& e) {
       set_error(k, std::string(kind_name(k)) + " sync error: " + e.what());
@@ -214,12 +214,21 @@ bool KubeSync::list(Kind k, std::string& rv) {
     if (expired) continue;
     if (page_rv.empty()) return fail("no metadata.resourceVersion");
 
-    if (k == kNodes) pg_.live_replace_nodes(nodes);
-    else pg_.live_replace_pods(pods);
+    if (k == kPods) {
+      // Predictions need the nodes: hold the first pod list until the first node list is in.
+      std::unique_lock lock(mu_);
+      cv_.wait(lock, [&] { return nodes_listed_ || stopping_.load(); });
+      if (stopping_) return false;
+    }
+    for (std::string& n : k == kNodes ? pg_.live_replace_nodes(nodes) : pg_.live_replace_pods(pods)) notes.push_back(std::move(n));
     rv = page_rv;
     known_[k] = std::move(known);
     for (std::string& n : notes) ignore(std::move(n));
     std::lock_guard lock(mu_);
+    if (k == kNodes && !nodes_listed_) {
+      nodes_listed_ = true;
+      cv_.notify_all();
+    }
     rv_[k] = rv;
     count_[k] = known_[k].size();
     error_[k].clear();
@@ -252,10 +261,12 @@ KubeSync::WatchEnd KubeSync::watch(Kind k, std::string& rv) {
         return !stopping_;
       });
   if (stopping_ || end == WatchEnd::Gone || error_event) return end;
+  // A clean end of a 200 stream is the server's watch timeout, not a failure.
+  // shortcut: a server that ends every watch at once is re-watched without pause; add a delay if one shows up.
+  if (res && status == 200) return WatchEnd::Closed;
   const std::string kind = kind_name(k);
   if (status != 0 && status != 200) set_error(k, kind + " watch: HTTP " + std::to_string(status));
-  else if (!res) set_error(k, kind + " watch: " + httplib::to_string(res.error()));
-  else set_error(k, kind + " watch: stream ended");
+  else set_error(k, kind + " watch: " + httplib::to_string(res.error()));
   return end;
 }
 

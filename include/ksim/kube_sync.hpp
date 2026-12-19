@@ -58,7 +58,7 @@ class KubeSync {
 
  private:
   enum Kind { kNodes = 0, kPods = 1 };
-  enum class WatchEnd { Gone, Dropped };
+  enum class WatchEnd { Gone, Dropped, Closed };  // Closed: the server ended the stream cleanly
 
   void run(Kind k);
   bool list(Kind k, std::string& rv);  // all pages, then one replace; false (and error_[k]) on failure
@@ -85,6 +85,7 @@ class KubeSync {
   bool started_ = false;
   std::atomic<bool> stopping_{false};  // also read without mu_ by the stream callbacks
   int exited_ = 0;                     // threads that have left run()
+  bool nodes_listed_ = false;          // the first node list is applied; the pod thread waits for it
   std::array<const char*, 2> state_{"disconnected", "disconnected"};
   std::array<std::string, 2> rv_;
   std::array<std::size_t, 2> count_{0, 0};

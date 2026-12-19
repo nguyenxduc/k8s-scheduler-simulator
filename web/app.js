@@ -71,7 +71,10 @@ function fmtTime(ms) {
 
 let state = null;
 const listeners = [];
+const syncListeners = [];
 function onState(fn) { listeners.push(fn); }
+// Also called when only the sync status and agreement changed (the server's "unchanged" answer).
+function onSync(fn) { syncListeners.push(fn); }
 
 let polling = null;
 async function refresh() {
@@ -82,7 +85,10 @@ async function refresh() {
       const since = state ? "?since=" + state.version : "";
       const next = await api("GET", "/api/state" + since);
       document.getElementById("st-error").textContent = "";
-      if (next) {  // null = 304: unchanged, keep the last state
+      if (next && next.unchanged) {  // a sync runs but the playground is the same: keep nodes and pods
+        state = { ...state, sync: next.sync, agreement: next.agreement };
+        for (const fn of syncListeners) fn(state);
+      } else if (next) {  // null (304, no sync): unchanged, keep the last state
         state = next;
         for (const fn of listeners) fn(state);
       }
@@ -139,14 +145,15 @@ function renderStatus(s) {
     ? `ksim vs kube: ${a.exact}/${a.decided} agree, ${a.tie}/${a.decided} within a tie`
     : "ksim vs kube: no decided pods yet";
 
-  const dis = (s.predictions || []).filter((p) => p.real_node !== null && p.real_node !== p.predicted_node);
-  document.getElementById("st-dis-count").textContent = "(" + dis.length + ")";
+  const total = a.decided - a.exact;  // the server sends only the newest 500, newest first
+  const dis = s.disagreements || [];
+  document.getElementById("st-dis-count").textContent = "(" + total + ")";
   const box = document.getElementById("st-dis");
   if (!dis.length) {
     box.replaceChildren(el("p", { className: "note" }, "None."));
     return;
   }
-  const rows = dis.slice(0, 500).map((p) => el("tr", null,
+  const rows = dis.map((p) => el("tr", null,
     el("td", { title: "UID " + p.pod_uid }, p.pod_name || p.pod_uid),
     el("td", null, p.predicted_node === null ? "(no feasible node)" : p.predicted_node),
     el("td", { className: "num" }, p.predicted_score),
@@ -159,7 +166,7 @@ function renderStatus(s) {
       el("th", { scope: "col", className: "num" }, "ksim score"), el("th", { scope: "col" }, "Real node"),
       el("th", { scope: "col", className: "num" }, "ksim score of real node"), el("th", { scope: "col" }, "Tie"))),
     el("tbody", null, rows)));
-  if (dis.length > 500) box.append(el("p", { className: "note" }, `Showing 500 of ${dis.length}.`));
+  if (total > dis.length) box.append(el("p", { className: "note" }, `Showing the newest ${dis.length} of ${total}.`));
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -168,5 +175,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const bar = document.querySelector("footer.status");
   new ResizeObserver(() => { document.body.style.paddingBottom = bar.offsetHeight + "px"; }).observe(bar);
   onState(renderStatus);
+  onSync(renderStatus);
   pollLoop();
 });

@@ -89,11 +89,21 @@ class FakeKubeApi {
     gone_next_[kind] = true;
   }
 
-  // Ends every watch stream of `kind` open now; later ones are not affected.
+  // Cuts every watch stream of `kind` open now mid-body, as a lost connection does; later ones
+  // are not affected.
   void drop_watch(const std::string& kind) {
     {
       std::lock_guard lock(mu_);
       dropped_upto_[kind] = streams_[kind];
+    }
+    cv_.notify_all();
+  }
+
+  // Ends every watch stream of `kind` open now cleanly, as a server-side watch timeout does.
+  void end_watch(const std::string& kind) {
+    {
+      std::lock_guard lock(mu_);
+      ended_upto_[kind] = streams_[kind];
     }
     cv_.notify_all();
   }
@@ -168,9 +178,11 @@ class FakeKubeApi {
     lock.unlock();
     res.set_chunked_content_provider("application/json", [this, kind, gen](std::size_t, httplib::DataSink& sink) {
       std::unique_lock l(mu_);
-      cv_.wait_for(l, std::chrono::milliseconds(20),
-                   [&] { return closing_ || dropped_upto_[kind] >= gen || !queue_[kind].empty(); });
-      if (closing_ || dropped_upto_[kind] >= gen) {
+      cv_.wait_for(l, std::chrono::milliseconds(20), [&] {
+        return closing_ || dropped_upto_[kind] >= gen || ended_upto_[kind] >= gen || !queue_[kind].empty();
+      });
+      if (dropped_upto_[kind] >= gen) return false;  // closes the connection without the last chunk
+      if (closing_ || ended_upto_[kind] >= gen) {
         l.unlock();
         sink.done();
         return true;
@@ -195,7 +207,8 @@ class FakeKubeApi {
   std::map<std::string, Failure> fail_;
   std::map<std::string, bool> gone_next_;
   std::map<std::string, std::uint64_t> streams_;       // watch streams opened, per kind
-  std::map<std::string, std::uint64_t> dropped_upto_;  // streams with gen <= this are ended
+  std::map<std::string, std::uint64_t> dropped_upto_;  // streams with gen <= this are cut
+  std::map<std::string, std::uint64_t> ended_upto_;    // streams with gen <= this are ended cleanly
   std::vector<Request> log_;
   httplib::Server svr_;
   int port_ = 0;

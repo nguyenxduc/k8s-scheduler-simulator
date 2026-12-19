@@ -1,5 +1,5 @@
 // Playground tab: nodes, pods, Schedule/Explain, explanation table, history, strategy, snapshot and sync.
-// Uses api(), el(), run(), onState(), refresh() and state from app.js.
+// Uses api(), el(), run(), onState(), onSync(), refresh() and state from app.js.
 "use strict";
 
 const ROW_CAP = 300;  // shortcut: lists show the first 300 matches; filter to narrow. Virtualize if live clusters need more.
@@ -287,6 +287,7 @@ async function upload(input, path, msg, okText) {
 
 document.addEventListener("DOMContentLoaded", () => {
   onState((s) => { renderNodeTypes(s); renderNodes(s); renderPods(s); renderStrategy(s); renderSync(s); });
+  onSync(renderSync);
   $("filter-nodes").addEventListener("input", () => state && renderNodes(state));
   $("filter-pods").addEventListener("input", () => state && renderPods(state));
 

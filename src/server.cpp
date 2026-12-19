@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <exception>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 namespace ksim {
@@ -174,6 +173,8 @@ json sync_json(const SyncStatus& s) {
           {"last_error", s.last_error}};
 }
 
+json agreement_json(const Agreement& a) { return {{"decided", a.decided}, {"exact", a.exact}, {"tie", a.tie}}; }
+
 json predictions_json(const std::vector<Prediction>& ps) {
   json out = json::array();
   for (const Prediction& p : ps) {
@@ -187,20 +188,12 @@ json predictions_json(const std::vector<Prediction>& ps) {
   return out;
 }
 
-// Node and pod names by id, from one state read, so explanations can show names. An id that is
-// gone by now (a node removed since an old attempt) maps to null.
+// Node and pod names by id, so explanations can show names. An id that is gone by now (a node
+// removed since an old attempt) maps to null.
 struct Names {
-  std::unordered_map<std::uint64_t, std::string> nodes, pods;
-
-  explicit Names(const Playground& pg) {
-    const json st = pg.state_json();
-    for (const json& n : st["nodes"]) nodes[n["id"].get<std::uint64_t>()] = n["name"].get<std::string>();
-    for (const json& p : st["pods"]) pods[p["id"].get<std::uint64_t>()] = p["name"].get<std::string>();
-  }
-  static json of(const std::unordered_map<std::uint64_t, std::string>& m, std::uint64_t id) {
-    const auto it = m.find(id);
-    return it == m.end() ? json(nullptr) : json(it->second);
-  }
+  const Playground& pg;
+  json node(NodeId id) const { return opt(pg.node_name(id)); }
+  json pod(PodId id) const { return opt(pg.pod_name(id)); }
 };
 
 json explanation_json(const Explanation& ex, const Names& names) {
@@ -213,7 +206,7 @@ json explanation_json(const Explanation& ex, const Names& names) {
       scores.push_back({{"plugin", s.plugin}, {"raw", s.raw}, {"weight", s.weight}, {"weighted", s.weighted}});
     }
     nodes.push_back({{"node", n.node},
-                     {"name", Names::of(names.nodes, n.node)},
+                     {"name", names.node(n.node)},
                      {"filters", std::move(filters)},
                      {"feasible", n.feasible},
                      {"scored", n.scored},
@@ -225,15 +218,15 @@ json explanation_json(const Explanation& ex, const Names& names) {
   json preemption = nullptr;
   if (ex.preemption) {
     json victims = json::array();
-    for (PodId v : ex.preemption->victims) victims.push_back({{"id", v}, {"name", Names::of(names.pods, v)}});
+    for (PodId v : ex.preemption->victims) victims.push_back({{"id", v}, {"name", names.pod(v)}});
     preemption = {{"node", ex.preemption->node},
-                  {"node_name", Names::of(names.nodes, ex.preemption->node)},
+                  {"node_name", names.node(ex.preemption->node)},
                   {"victims", std::move(victims)},
                   {"cost", ex.preemption->cost}};
   }
   return {{"strategy", ex.strategy},
           {"chosen", ex.chosen ? json(*ex.chosen) : json(nullptr)},
-          {"chosen_name", ex.chosen ? Names::of(names.nodes, *ex.chosen) : json(nullptr)},
+          {"chosen_name", ex.chosen ? names.node(*ex.chosen) : json(nullptr)},
           {"preemption", std::move(preemption)},
           {"failure", ex.failure},
           {"nodes", std::move(nodes)}};
@@ -410,16 +403,19 @@ void Server::routes() {
         syncing = true;
       }
     }
-    // Never 304 while a sync runs: its status changes without a playground version bump.
-    if (since && !syncing && *since == pg_.version()) {
-      res.status = 304;
+    if (since && *since == pg_.version()) {
+      // Never 304 while a sync runs: its status changes without a playground version bump.
+      if (!syncing) {
+        res.status = 304;
+        return;
+      }
+      reply(res, {{"unchanged", true}, {"version", *since}, {"sync", std::move(sync)}, {"agreement", agreement_json(pg_.agreement())}});
       return;
     }
     json st = pg_.state_json();
     st["sync"] = std::move(sync);
-    st["predictions"] = predictions_json(pg_.predictions());
-    const Agreement a = pg_.agreement();
-    st["agreement"] = {{"decided", a.decided}, {"exact", a.exact}, {"tie", a.tie}};
+    st["agreement"] = agreement_json(pg_.agreement());
+    st["disagreements"] = predictions_json(pg_.disagreements());
     reply(res, st);
   });
 
@@ -456,15 +452,15 @@ void Server::routes() {
   });
   h.Post(R"(/api/pods/([^/]+)/schedule)", [this](const Request& req, Response& res) {
     const Explanation ex = pg_.schedule(pod_id(req));
-    reply(res, explanation_json(ex, Names(pg_)));
+    reply(res, explanation_json(ex, Names{pg_}));
   });
   h.Post(R"(/api/pods/([^/]+)/explain)", [this](const Request& req, Response& res) {
     const Explanation ex = pg_.explain(pod_id(req));
-    reply(res, explanation_json(ex, Names(pg_)));
+    reply(res, explanation_json(ex, Names{pg_}));
   });
   h.Get(R"(/api/pods/([^/]+)/history)", [this](const Request& req, Response& res) {
     const std::vector<Attempt> attempts = pg_.history(pod_id(req));
-    const Names names(pg_);
+    const Names names{pg_};
     json out = json::array();
     for (const Attempt& a : attempts) {
       out.push_back({{"wall_ms", a.wall_ms}, {"strategy", a.strategy}, {"explanation", explanation_json(a.explanation, names)}});

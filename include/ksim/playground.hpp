@@ -43,7 +43,7 @@ struct Prediction {
 };
 
 struct Agreement {
-  std::size_t decided = 0;  // predictions with a real node
+  std::size_t decided = 0;  // predictions with a real node, since sync started
   std::size_t exact = 0;    // real node == predicted node
   std::size_t tie = 0;      // real node's ksim score == predicted score
 };
@@ -54,12 +54,16 @@ struct Agreement {
 class Playground {
  public:
   static constexpr std::size_t kMaxHistory = 20;
+  static constexpr std::size_t kMaxDisagreements = 500;  // decided predictions kept for display
 
   // `base` supplies node types and prices; nodes from initial_count are Local.
   Playground(ClusterConfig base, StrategyConfig strategy);
 
-  std::uint64_t version() const;  // +1 on every successful mutation
+  std::uint64_t version() const;  // +1 on every mutation that changed something
   nlohmann::json state_json() const;
+  // For display: nullopt for a removed node or a retired pod.
+  std::optional<std::string> node_name(NodeId id) const;
+  std::optional<std::string> pod_name(PodId id) const;
 
   NodeId add_local_node(const NodeSpec& spec, std::optional<std::int64_t> hourly_cost_cents);
   NodeId add_local_node_of_type(const std::string& type_name);
@@ -83,20 +87,24 @@ class Playground {
 
   // Live objects, fed by KubeSync. Identity is the Kubernetes uid. Sync wins: live nodes may be
   // over-committed (live pods are force-bound), local pods give way newest first, a live node
-  // takes over the name of a local node. Each call takes the lock and bumps version.
+  // takes over the name of a local node. Each call takes the lock and bumps version if anything
+  // changed (a status-only update changes nothing ksim models).
   void live_upsert_node(const KubeNode& node);
   void live_delete_node(const std::string& uid);  // unknown uid: no-op
   void live_upsert_pod(const KubePod& pod);       // Succeeded/Failed phase -> delete
   void live_delete_pod(const std::string& uid);   // unknown uid: no-op
   // Relist of one kind: reconciles it by uid (a uid missing from the list is deleted), leaving
-  // the other kind alone. Pods first seen Pending are predicted in list order.
-  void live_replace_nodes(const std::vector<KubeNode>& nodes);
-  void live_replace_pods(const std::vector<KubePod>& pods);
-  void live_replace_all(const KubeList& list);  // nodes, then pods, under one lock
+  // the other kind alone. Pods first seen Pending are predicted in list order. An object that
+  // fails the checks is skipped (its old copy, if any, stays); returns why each was skipped.
+  std::vector<std::string> live_replace_nodes(const std::vector<KubeNode>& nodes);
+  std::vector<std::string> live_replace_pods(const std::vector<KubePod>& pods);
+  std::vector<std::string> live_replace_all(const KubeList& list);  // nodes, then pods, under one lock
   void live_clear();  // on sync stop: drops every live object and prediction
 
-  std::vector<Prediction> predictions() const;  // sorted by pod uid
-  Agreement agreement() const;
+  // Undecided predictions and the last kMaxDisagreements disagreements, sorted by pod uid.
+  std::vector<Prediction> predictions() const;
+  std::vector<Prediction> disagreements() const;  // decided, real node != predicted; newest first
+  Agreement agreement() const;  // counts every decided prediction, kept or not
   void set_sync_connected(bool connected);  // import_snapshot refuses while true
 
   // nullopt when both the playground state and the live mirror are consistent.
@@ -111,7 +119,7 @@ class Playground {
   struct PodMeta {
     Origin origin = Origin::Local;
     std::string name;
-    std::deque<Attempt> history;
+    std::vector<Attempt> history;  // not a deque: an empty one allocates nothing
     std::string uid;  // live only
   };
   struct LiveNode {
@@ -125,7 +133,7 @@ class Playground {
   };
   struct PredictionRecord {
     Prediction p;
-    std::vector<std::pair<NodeId, std::int64_t>> scored;  // mirror node -> total, ascending; dropped once decided
+    std::vector<std::pair<NodeId, std::int64_t>> scored;  // mirror node -> total, ascending
   };
 
   void rebuild_scheduler(StrategyConfig strategy);
@@ -135,20 +143,23 @@ class Playground {
   NodeId add_node_locked(const NodeSpec& spec, std::optional<std::int64_t> price);
   PodId add_pod_locked(Pod pod, std::string name);
   void clear_locked();  // forget everything; keeps strategy and base
+  void retire_pod(PodId id);  // retire in state_ and free its meta
   void reset_mirror();
   NodeId track_node(NodeId id, NodeMeta meta);
   std::vector<PodId> drop_node(NodeId id);  // fail_node + name index; returns the released pods
   void make_room(NodeId node, Resources need);  // unbind local pods, newest first, until need fits
-  void upsert_node_locked(const KubeNode& kn);
-  void remove_live_node(const std::string& uid);
-  void upsert_pod_locked(const KubePod& kp);
-  void remove_live_pod(const std::string& uid);
+  // These four return whether anything changed.
+  bool upsert_node_locked(const KubeNode& kn);
+  bool remove_live_node(const std::string& uid);
+  bool upsert_pod_locked(const KubePod& kp);
+  bool remove_live_pod(const std::string& uid);
   LivePod new_live_pod(const std::string& uid, const KubePod& kp);  // pending pod in both states
   void unwait(const std::string& uid, const LivePod& lp);
   void place_live_pod(const std::string& uid);  // bind to its real node in both states, or wait for it
   void predict(const std::string& uid);
-  void replace_nodes_locked(const std::vector<KubeNode>& nodes);
-  void replace_pods_locked(const std::vector<KubePod>& pods);
+  // Both add why each skipped object was skipped to `skipped`, and return whether anything changed.
+  bool replace_nodes_locked(const std::vector<KubeNode>& nodes, std::vector<std::string>& skipped);
+  bool replace_pods_locked(const std::vector<KubePod>& pods, std::vector<std::string>& skipped);
   void record_real_node(const std::string& uid, const std::string& node);
 
   mutable std::mutex mu_;
@@ -170,7 +181,9 @@ class Playground {
   std::unordered_map<std::string, LiveNode> live_nodes_;    // by uid
   std::unordered_map<std::string, LivePod> live_pods_;      // by uid
   std::unordered_map<std::string, std::set<std::string>> waiting_;  // node name -> uids of live pods naming it
-  std::unordered_map<std::string, PredictionRecord> predictions_;  // by pod uid
+  std::unordered_map<std::string, PredictionRecord> predictions_;  // undecided only, by pod uid
+  std::deque<Prediction> disagreements_;  // oldest first, at most kMaxDisagreements
+  Agreement agreement_;
   bool sync_connected_ = false;
 };
 

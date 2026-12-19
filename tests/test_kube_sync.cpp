@@ -274,7 +274,7 @@ TEST(KubeSyncTest, PaginatedListAppliesOnceAfterLastPage) {
   EXPECT_EQ(api.lists("nodes"), 3u);
   EXPECT_EQ(api.count("/api/v1/nodes?limit=500&continue="), 2u);
   EXPECT_EQ(api.count("/api/v1/pods?limit=500"), 1u);
-  EXPECT_EQ(pg.version(), v0 + 2) << "one replace per kind, after the last page";
+  EXPECT_EQ(pg.version(), v0 + 1) << "one node replace, after the last page; the empty pod list changes nothing";
   EXPECT_EQ(live(pg, "nodes").size(), 1100u);
   EXPECT_EQ(api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=7&allowWatchBookmarks=true");
   const SyncStatus s = sync.status();
@@ -342,4 +342,53 @@ TEST(KubeSyncTest, EmptyListVersionIsAFailure) {
   f.api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 1; }));
   EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
+}
+
+// A server-side watch timeout ends the stream cleanly: watch again from the last version, with
+// no error, no reconnect and no relist.
+TEST(KubeSyncTest, WatchTimeoutIsNotAnError) {
+  Fixture f;
+  f.start();
+  f.api.end_watch("nodes");
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true");
+  const SyncStatus s = f.sync->status();
+  EXPECT_EQ(s.last_error, "");
+  EXPECT_EQ(s.reconnects, 0u);
+  EXPECT_EQ(f.api.lists("nodes"), 1u);
+  f.api.push_event("nodes", "ADDED", node_json("n2", "node-2", "11"));  // the new watch works
+  ASSERT_TRUE(eventually([&] { return live(f.pg, "nodes").count("node-2") == 1; }));
+}
+
+// Pods listed before the first node list must not be predicted against an empty mirror.
+TEST(KubeSyncTest, PodsWaitForTheFirstNodeList) {
+  FakeKubeApi api;
+  Playground pg(no_nodes(), StrategyConfig{});
+  api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
+  api.set_list("pods", {pod_json("p1", "pending-1", "10")}, "10");  // Pending, fits node-1
+  api.fail_list_page("nodes", 0, 500, 1);  // the first node list fails, so the pod list is in first
+  KubeSync sync(pg, api.url(), 200ms);
+  sync.start();
+  ASSERT_TRUE(eventually([&] { return api.watches("nodes") == 1 && api.watches("pods") == 1; }));
+  const auto preds = pg.predictions();
+  ASSERT_EQ(preds.size(), 1u);
+  EXPECT_EQ(preds[0].predicted_node, "node-1") << "predicted against an empty mirror";
+}
+
+// One object the playground refuses must not make every relist fail: the rest applies and the
+// refused one is listed as ignored.
+TEST(KubeSyncTest, RelistSkipsAnObjectThePlaygroundRefuses) {
+  Fixture f;
+  json huge = pod_json("p2", "huge", "10", "node-1");
+  json c = huge["spec"]["containers"][0];
+  c["resources"]["requests"]["memory"] = "4Pi";  // two of them: more than ksim's resource limit
+  huge["spec"]["containers"] = json::array({c, c});
+  f.api.set_list("pods", {pod_json("p1", "pod-1", "10", "node-1"), huge}, "10");
+  f.start();
+  EXPECT_EQ(live(f.pg, "pods"), std::set<std::string>{"default/pod-1"});
+  const SyncStatus s = f.sync->status();
+  EXPECT_EQ(s.last_error, "");
+  EXPECT_EQ(s.reconnects, 0u);
+  ASSERT_EQ(s.ignored.size(), 1u);
+  EXPECT_NE(s.ignored[0].find("default/huge"), std::string::npos) << s.ignored[0];
 }

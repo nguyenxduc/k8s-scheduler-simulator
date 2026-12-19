@@ -33,7 +33,7 @@ class ClusterState {
   void bind(PodId pod, NodeId node, SimTime now, bool force = false);
   void unbind(PodId pod);  // Running -> Pending, generation++
   void finish(PodId pod);  // Running -> Succeeded
-  void retire(PodId pod);  // Pending or Running -> Succeeded
+  void retire(PodId pod);  // Pending or Running -> Succeeded; frees labels, selector, tolerations, anti-affinity
   // Unbinds every pod on the node (ascending id) and marks it dead. Returns those pods.
   std::vector<PodId> fail_node(NodeId node, SimTime now);
   // Throws std::logic_error unless the node is alive and empty.

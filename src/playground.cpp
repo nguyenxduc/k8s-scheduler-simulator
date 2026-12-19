@@ -8,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace ksim {
 namespace {
@@ -198,6 +199,11 @@ bool same_spec(const Pod& a, const Pod& b) {
          a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
+// Node fields a live node update can change.
+bool same_node(const Node& n, const NodeSpec& s) {
+  return n.allocatable == s.allocatable && n.labels == s.labels && n.taints == s.taints && n.schedulable == s.schedulable;
+}
+
 // Total for `node` in an ascending (node, total) list, if it was scored.
 std::optional<std::int64_t> total_on(const std::vector<std::pair<NodeId, std::int64_t>>& scored, NodeId node) {
   const auto it = std::lower_bound(scored.begin(), scored.end(), node, [](const auto& e, NodeId id) { return e.first < id; });
@@ -263,6 +269,13 @@ std::optional<NodeId> Playground::alive_node(const std::string& name) const {
   return it->second;
 }
 
+void Playground::retire_pod(PodId id) {
+  state_->retire(id);
+  PodMeta freed;
+  freed.origin = pod_meta_[id].origin;
+  std::swap(pod_meta_[id], freed);  // swap, not assign: assigning a short string keeps the old buffer
+}
+
 NodeId Playground::track_node(NodeId id, NodeMeta meta) {
   node_meta_.push_back(std::move(meta));
   node_by_name_[state_->node(id).name] = id;
@@ -321,6 +334,18 @@ PodId Playground::add_pod_locked(Pod pod, std::string name) {
 std::uint64_t Playground::version() const {
   std::lock_guard lock(mu_);
   return version_;
+}
+
+std::optional<std::string> Playground::node_name(NodeId id) const {
+  std::lock_guard lock(mu_);
+  if (id >= state_->node_count() || !state_->node(id).alive) return std::nullopt;
+  return state_->node(id).name;
+}
+
+std::optional<std::string> Playground::pod_name(PodId id) const {
+  std::lock_guard lock(mu_);
+  if (id >= state_->pod_count() || state_->pod(id).state == PodState::Succeeded) return std::nullopt;
+  return pod_meta_[id].name;
 }
 
 json Playground::state_json() const {
@@ -405,7 +430,7 @@ void Playground::remove_local_pod(PodId id) {
   std::lock_guard lock(mu_);
   require_pod(id);
   if (pod_meta_[id].origin == Origin::Live) fail("pod " + std::to_string(id) + " is live; it is read-only");
-  state_->retire(id);
+  retire_pod(id);
   ++version_;
 }
 
@@ -428,9 +453,9 @@ Explanation Playground::schedule(PodId id) {
     }
     state_->bind(id, *ex.chosen, 0);
   }
-  std::deque<Attempt>& hist = pod_meta_[id].history;
+  std::vector<Attempt>& hist = pod_meta_[id].history;
   hist.push_back({wall_ms(), strategy_.name, ex});
-  if (hist.size() > kMaxHistory) hist.pop_front();
+  if (hist.size() > kMaxHistory) hist.erase(hist.begin());
   ++version_;
   return ex;
 }
@@ -451,7 +476,7 @@ void Playground::set_strategy(StrategyConfig strategy) {
 void Playground::reset_local() {
   std::lock_guard lock(mu_);
   for (PodId p = 0; p < state_->pod_count(); ++p) {
-    if (state_->pod(p).state != PodState::Succeeded && pod_meta_[p].origin == Origin::Local) state_->retire(p);
+    if (state_->pod(p).state != PodState::Succeeded && pod_meta_[p].origin == Origin::Local) retire_pod(p);
   }
   for (NodeId n = 0; n < state_->node_count(); ++n) {
     if (state_->node(n).alive && node_meta_[n].origin == Origin::Local) drop_node(n);
@@ -552,15 +577,17 @@ void Playground::import_kubectl(const json& list) {
 
 // ---- live objects ----
 
-void Playground::upsert_node_locked(const KubeNode& kn) {
+bool Playground::upsert_node_locked(const KubeNode& kn) {
   NodeSpec spec = kn.spec;
   spec.allow_overcommit = true;  // live pods are force-bound; never turned off again
   if (const auto it = live_nodes_.find(kn.uid); it != live_nodes_.end()) {
-    if (state_->node(it->second.main).name == spec.name) {
+    const Node& old = state_->node(it->second.main);
+    if (old.name == spec.name) {
+      if (same_node(old, spec)) return false;  // a status-only update
       state_->update_node(it->second.main, spec);
       mirror_->update_node(it->second.mirror, spec);
       make_room(it->second.main, {});  // a shrunk node sheds local pods until it fits
-      return;
+      return true;
     }
     remove_live_node(kn.uid);  // renamed: delete + add
   }
@@ -580,11 +607,12 @@ void Playground::upsert_node_locked(const KubeNode& kn) {
     waiting_.erase(w);
     for (const std::string& uid : uids) place_live_pod(uid);
   }
+  return true;
 }
 
-void Playground::remove_live_node(const std::string& uid) {
+bool Playground::remove_live_node(const std::string& uid) {
   const auto it = live_nodes_.find(uid);
-  if (it == live_nodes_.end()) return;
+  if (it == live_nodes_.end()) return false;
   const LiveNode ln = it->second;
   live_nodes_.erase(it);
   const std::string name = state_->node(ln.main).name;
@@ -594,6 +622,7 @@ void Playground::remove_live_node(const std::string& uid) {
   }
   mirror_by_name_.erase(name);
   mirror_->fail_node(ln.mirror, 0);
+  return true;
 }
 
 Playground::LivePod Playground::new_live_pod(const std::string& uid, const KubePod& kp) {
@@ -615,7 +644,7 @@ void Playground::unwait(const std::string& uid, const LivePod& lp) {
   if (w->second.empty()) waiting_.erase(w);
 }
 
-void Playground::upsert_pod_locked(const KubePod& kp) {
+bool Playground::upsert_pod_locked(const KubePod& kp) {
   if (kp.phase == "Succeeded" || kp.phase == "Failed") return remove_live_pod(kp.uid);  // they hold no resources
   const auto it = live_pods_.find(kp.uid);
   if (it == live_pods_.end()) {
@@ -627,18 +656,18 @@ void Playground::upsert_pod_locked(const KubePod& kp) {
     } else {
       predict(kp.uid);  // once, when first seen Pending (spec rule 1)
     }
-    return;
+    return true;
   }
   LivePod& lp = it->second;
   const bool same = same_spec(state_->pod(lp.main), kp.pod);
-  if (same && lp.node_name == kp.node_name) return;  // a status-only change
+  if (same && lp.node_name == kp.node_name) return false;  // a status-only change
   unwait(kp.uid, lp);
   if (same) {
     if (state_->pod(lp.main).state == PodState::Running) state_->unbind(lp.main);
     if (mirror_->pod(lp.mirror).state == PodState::Running) mirror_->unbind(lp.mirror);  // a tentative binding gives way
   } else {
     // The engine cannot resize a pod in place: replace it (a tentative binding is dropped, not re-predicted).
-    state_->retire(lp.main);
+    retire_pod(lp.main);
     mirror_->retire(lp.mirror);
     const LivePod fresh = new_live_pod(kp.uid, kp);
     lp.main = fresh.main;
@@ -647,17 +676,18 @@ void Playground::upsert_pod_locked(const KubePod& kp) {
   if (kp.node_name && !lp.node_name) record_real_node(kp.uid, *kp.node_name);
   lp.node_name = kp.node_name;
   if (lp.node_name) place_live_pod(kp.uid);
+  return true;
 }
 
-void Playground::remove_live_pod(const std::string& uid) {
+bool Playground::remove_live_pod(const std::string& uid) {
   const auto it = live_pods_.find(uid);
-  if (it == live_pods_.end()) return;
+  if (it == live_pods_.end()) return false;
   unwait(uid, it->second);
-  state_->retire(it->second.main);
+  retire_pod(it->second.main);
   mirror_->retire(it->second.mirror);  // drops a tentative binding too
   live_pods_.erase(it);
-  const auto p = predictions_.find(uid);
-  if (p != predictions_.end() && !p->second.p.real_node) predictions_.erase(p);  // never decided
+  predictions_.erase(uid);  // never decided
+  return true;
 }
 
 void Playground::place_live_pod(const std::string& uid) {
@@ -690,115 +720,141 @@ void Playground::predict(const std::string& uid) {
 
 void Playground::record_real_node(const std::string& uid, const std::string& node) {
   const auto it = predictions_.find(uid);
-  if (it == predictions_.end() || it->second.p.real_node) return;
-  PredictionRecord& r = it->second;
-  r.p.real_node = node;
-  if (const auto m = mirror_by_name_.find(node); m != mirror_by_name_.end()) r.p.real_node_score = total_on(r.scored, m->second);
-  r.scored = decltype(r.scored){};  // decided: free the per-node scores
+  if (it == predictions_.end()) return;
+  Prediction p = std::move(it->second.p);
+  p.real_node = node;
+  if (const auto m = mirror_by_name_.find(node); m != mirror_by_name_.end()) p.real_node_score = total_on(it->second.scored, m->second);
+  predictions_.erase(it);  // decided: only the counts, and the last disagreements, are kept
+  ++agreement_.decided;
+  if (p.real_node_score == p.predicted_score) ++agreement_.tie;
+  if (node == p.predicted_node) {
+    ++agreement_.exact;
+    return;
+  }
+  disagreements_.push_back(std::move(p));
+  if (disagreements_.size() > kMaxDisagreements) disagreements_.pop_front();
 }
 
 void Playground::live_upsert_node(const KubeNode& node) {
   std::lock_guard lock(mu_);
   check_spec(node.spec);
-  upsert_node_locked(node);
-  ++version_;
+  if (upsert_node_locked(node)) ++version_;
 }
 
 void Playground::live_delete_node(const std::string& uid) {
   std::lock_guard lock(mu_);
-  remove_live_node(uid);
-  ++version_;
+  if (remove_live_node(uid)) ++version_;
 }
 
 void Playground::live_upsert_pod(const KubePod& pod) {
   std::lock_guard lock(mu_);
   check_pod(pod.pod);
-  upsert_pod_locked(pod);
-  ++version_;
+  if (upsert_pod_locked(pod)) ++version_;
 }
 
 void Playground::live_delete_pod(const std::string& uid) {
   std::lock_guard lock(mu_);
-  remove_live_pod(uid);
-  ++version_;
+  if (remove_live_pod(uid)) ++version_;
 }
 
-// Both check everything first, so a bad object leaves the state untouched.
-void Playground::replace_nodes_locked(const std::vector<KubeNode>& nodes) {
-  for (const KubeNode& n : nodes) check_spec(n.spec);
+bool Playground::replace_nodes_locked(const std::vector<KubeNode>& nodes, std::vector<std::string>& skipped) {
   std::unordered_set<std::string> uids;
-  for (const KubeNode& n : nodes) uids.insert(n.uid);
+  std::vector<const KubeNode*> good;
+  for (const KubeNode& n : nodes) {
+    uids.insert(n.uid);  // a skipped one keeps its old copy, as on the watch path
+    try {
+      check_spec(n.spec);
+      good.push_back(&n);
+    } catch (const InputError& e) {
+      skipped.push_back("node '" + n.spec.name + "' skipped: " + e.what());
+    }
+  }
   std::vector<std::string> gone;
   for (const auto& [uid, ln] : live_nodes_) {
     if (!uids.contains(uid)) gone.push_back(uid);
   }
-  for (const std::string& uid : gone) remove_live_node(uid);
-  for (const KubeNode& n : nodes) upsert_node_locked(n);
+  bool changed = false;
+  for (const std::string& uid : gone) changed = remove_live_node(uid) || changed;
+  for (const KubeNode* n : good) changed = upsert_node_locked(*n) || changed;
+  return changed;
 }
 
-void Playground::replace_pods_locked(const std::vector<KubePod>& pods) {
-  for (const KubePod& p : pods) check_pod(p.pod);
+bool Playground::replace_pods_locked(const std::vector<KubePod>& pods, std::vector<std::string>& skipped) {
   std::unordered_set<std::string> uids;
-  for (const KubePod& p : pods) uids.insert(p.uid);
+  std::vector<const KubePod*> good;
+  for (const KubePod& p : pods) {
+    uids.insert(p.uid);  // a skipped one keeps its old copy, as on the watch path
+    try {
+      check_pod(p.pod);
+      good.push_back(&p);
+    } catch (const InputError& e) {
+      skipped.push_back("pod '" + (p.ns.empty() ? p.name : p.ns + "/" + p.name) + "' skipped: " + e.what());
+    }
+  }
   std::vector<std::string> gone;
   for (const auto& [uid, lp] : live_pods_) {
     if (!uids.contains(uid)) gone.push_back(uid);
   }
-  for (const std::string& uid : gone) remove_live_pod(uid);
-  for (const KubePod& p : pods) upsert_pod_locked(p);  // list order is arrival order for predictions
+  bool changed = false;
+  for (const std::string& uid : gone) changed = remove_live_pod(uid) || changed;
+  for (const KubePod* p : good) changed = upsert_pod_locked(*p) || changed;  // list order is arrival order for predictions
+  return changed;
 }
 
-void Playground::live_replace_nodes(const std::vector<KubeNode>& nodes) {
+std::vector<std::string> Playground::live_replace_nodes(const std::vector<KubeNode>& nodes) {
   std::lock_guard lock(mu_);
-  replace_nodes_locked(nodes);
-  ++version_;
+  std::vector<std::string> skipped;
+  if (replace_nodes_locked(nodes, skipped)) ++version_;
+  return skipped;
 }
 
-void Playground::live_replace_pods(const std::vector<KubePod>& pods) {
+std::vector<std::string> Playground::live_replace_pods(const std::vector<KubePod>& pods) {
   std::lock_guard lock(mu_);
-  replace_pods_locked(pods);
-  ++version_;
+  std::vector<std::string> skipped;
+  if (replace_pods_locked(pods, skipped)) ++version_;
+  return skipped;
 }
 
-void Playground::live_replace_all(const KubeList& list) {
+std::vector<std::string> Playground::live_replace_all(const KubeList& list) {
   std::lock_guard lock(mu_);
-  for (const KubePod& p : list.pods) check_pod(p.pod);  // fail before the node pass changes anything
-  replace_nodes_locked(list.nodes);
-  replace_pods_locked(list.pods);
-  ++version_;
+  std::vector<std::string> skipped;
+  const bool nodes = replace_nodes_locked(list.nodes, skipped);
+  if (replace_pods_locked(list.pods, skipped) || nodes) ++version_;
+  return skipped;
 }
 
 void Playground::live_clear() {
   std::lock_guard lock(mu_);
-  for (const auto& [uid, lp] : live_pods_) state_->retire(lp.main);
+  const bool changed = !live_pods_.empty() || !live_nodes_.empty() || agreement_.decided > 0;
+  for (const auto& [uid, lp] : live_pods_) retire_pod(lp.main);
   for (const auto& [uid, ln] : live_nodes_) drop_node(ln.main);  // local pods on them go back to pending
   live_pods_.clear();
   live_nodes_.clear();
   waiting_.clear();
   predictions_.clear();
+  disagreements_.clear();
+  agreement_ = {};
   reset_mirror();
-  ++version_;
+  if (changed) ++version_;
 }
 
 std::vector<Prediction> Playground::predictions() const {
   std::lock_guard lock(mu_);
-  std::vector<Prediction> out;
-  out.reserve(predictions_.size());
+  std::vector<Prediction> out(disagreements_.begin(), disagreements_.end());
+  out.reserve(out.size() + predictions_.size());
   for (const auto& [uid, r] : predictions_) out.push_back(r.p);
   std::sort(out.begin(), out.end(), [](const Prediction& a, const Prediction& b) { return a.pod_uid < b.pod_uid; });
   return out;
 }
 
+std::vector<Prediction> Playground::disagreements() const {
+  std::lock_guard lock(mu_);
+  return {disagreements_.rbegin(), disagreements_.rend()};
+}
+
 Agreement Playground::agreement() const {
   std::lock_guard lock(mu_);
-  Agreement a;
-  for (const auto& [uid, r] : predictions_) {
-    if (!r.p.real_node) continue;
-    ++a.decided;
-    if (*r.p.real_node == r.p.predicted_node) ++a.exact;
-    if (r.p.real_node_score == r.p.predicted_score) ++a.tie;
-  }
-  return a;
+  return agreement_;
 }
 
 void Playground::set_sync_connected(bool connected) {

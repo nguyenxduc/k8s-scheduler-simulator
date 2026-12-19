@@ -188,3 +188,28 @@ TEST(ClusterStateCustomTest, RetirePendingAndRunning) {
   EXPECT_EQ(s.free(n), (Resources{4000, 8192}));
   EXPECT_EQ(s.check_invariants(), std::nullopt);
 }
+
+// A retired pod never runs again: its labels, selector, tolerations and anti-affinity are freed so
+// a long-running playground does not keep them.
+TEST(ClusterStateCustomTest, RetireReleasesSchedulingData) {
+  ClusterState s({});
+  const NodeId n = s.add_node(NodeSpec{.name = "w", .allocatable = {4000, 8192}}, 0);
+  Pod p = make_pod({100, 100});
+  p.labels = {{"app", "web"}};
+  p.node_selector = {{"disk", "ssd"}};
+  p.tolerations = {{"dedicated", "gpu"}};
+  p.anti_affinity = AntiAffinity{"hostname", {"app", "web"}};
+  const PodId running = s.add_pod(p);
+  const PodId pending = s.add_pod(p);
+  s.bind(running, n, 0);
+  s.retire(running);
+  s.retire(pending);
+  for (const PodId id : {running, pending}) {
+    EXPECT_TRUE(s.pod(id).labels.empty());
+    EXPECT_TRUE(s.pod(id).node_selector.empty());
+    EXPECT_TRUE(s.pod(id).tolerations.empty());
+    EXPECT_FALSE(s.pod(id).anti_affinity.has_value());
+  }
+  EXPECT_EQ(s.anti_affinity_count("hostname", "w", {"app", "web"}), 0);  // released while the labels were still there
+  EXPECT_EQ(s.check_invariants(), std::nullopt);
+}

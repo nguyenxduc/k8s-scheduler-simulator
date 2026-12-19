@@ -137,7 +137,7 @@ TEST(ServerTest, StateAndSince304) {
   EXPECT_TRUE(st["pods"].is_array());
   EXPECT_EQ(st["strategy"]["name"], "kube-default");
   EXPECT_EQ(st["sync"]["state"], "disconnected");
-  EXPECT_TRUE(st["predictions"].is_array());
+  EXPECT_TRUE(st["disagreements"].is_array());
   EXPECT_EQ(st["agreement"]["decided"], 0);
   const auto v = st["version"].get<std::uint64_t>();
 
@@ -465,11 +465,18 @@ TEST(ServerTest, ConcurrentReadsDuringSync) {
   EXPECT_GT(reads, 0);
 
   // While a sync runs the answer is never 304: its status can change without a version bump.
+  // An unchanged playground gets a small body with the sync status and agreement only.
   const json st = s.get("/api/state");
   EXPECT_EQ(st["sync"]["nodes"], kEvents + 1);
-  auto r = s.cli.Get("/api/state?since=" + std::to_string(st["version"].get<std::uint64_t>()));
-  ASSERT_TRUE(r);
-  EXPECT_EQ(r->status, 200);
+  const auto v = st["version"].get<std::uint64_t>();
+  const json same = s.get("/api/state?since=" + std::to_string(v));
+  EXPECT_EQ(same["unchanged"], true);
+  EXPECT_EQ(same["version"], v);
+  EXPECT_EQ(same["sync"]["nodes"], kEvents + 1);
+  EXPECT_EQ(same["agreement"]["decided"], 0);
+  EXPECT_FALSE(same.contains("nodes"));
+  EXPECT_FALSE(same.contains("pods"));
+  EXPECT_FALSE(s.get("/api/state?since=" + std::to_string(v - 1)).contains("unchanged"));
 
   s.post("/api/sync/stop", json::object());
   EXPECT_EQ(s.get("/api/state")["sync"]["state"], "disconnected");
@@ -478,7 +485,8 @@ TEST(ServerTest, ConcurrentReadsDuringSync) {
   for (const auto& req : api.log()) EXPECT_EQ(req.method, "GET") << req.target;
 }
 
-TEST(ServerTest, PredictionsCarryPodName) {
+// The state carries agreement counts and the disagreements only, newest first, with pod names.
+TEST(ServerTest, DisagreementsCarryPodName) {
   FakeKubeApi api;
   json pending = kube_pod("p1", "web-1", "");
   pending["spec"].erase("nodeName");
@@ -487,12 +495,18 @@ TEST(ServerTest, PredictionsCarryPodName) {
   api.set_list("pods", {pending}, "1");
   Running s;
   s.post("/api/sync/start", {{"proxy_url", api.url()}});
-  ASSERT_TRUE(eventually([&] { return s.get("/api/state")["predictions"].size() == 1u; }));
-  const json p = s.get("/api/state")["predictions"][0];
+  ASSERT_TRUE(eventually([&] { return s.get("/api/state")["sync"]["state"] == "watching"; }));
+  EXPECT_FALSE(s.get("/api/state").contains("predictions"));
+  api.push_event("pods", "MODIFIED", kube_pod("p1", "web-1", "elsewhere"));  // the real scheduler chose another node
+  ASSERT_TRUE(eventually([&] { return s.get("/api/state")["disagreements"].size() == 1u; }));
+  const json st = s.get("/api/state");
+  EXPECT_EQ(st["agreement"]["decided"], 1);
+  EXPECT_EQ(st["agreement"]["exact"], 0);
+  const json p = st["disagreements"][0];
   EXPECT_EQ(p["pod_uid"], "p1");
-  ASSERT_TRUE(p.contains("pod_name")) << p;
   EXPECT_EQ(p["pod_name"], "default/web-1");
   EXPECT_EQ(p["predicted_node"], "live-0");
+  EXPECT_EQ(p["real_node"], "elsewhere");
   s.post("/api/sync/stop", json::object());
 }
 

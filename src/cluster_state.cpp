@@ -132,8 +132,14 @@ void ClusterState::finish(PodId pod_id) {
 }
 
 void ClusterState::retire(PodId pod_id) {
-  if (pods_.at(pod_id).state == PodState::Running) release(pod_id);
-  pods_[pod_id].state = PodState::Succeeded;
+  if (pods_.at(pod_id).state == PodState::Running) release(pod_id);  // unindexes its labels first
+  Pod& pod = pods_[pod_id];
+  pod.state = PodState::Succeeded;
+  // A retired pod never binds again, so nothing reads these: free them (a long sync retires many).
+  pod.labels = Labels{};
+  pod.node_selector = Labels{};
+  pod.tolerations = std::vector<KeyValue>{};
+  pod.anti_affinity.reset();
 }
 
 std::vector<PodId> ClusterState::fail_node(NodeId node_id, SimTime now) {
