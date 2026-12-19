@@ -287,13 +287,13 @@ void Playground::make_room(NodeId node, Resources need) {
 
 NodeId Playground::require_local_node(const std::string& name) const {
   const auto id = alive_node(name);
-  if (!id) fail("node '" + name + "' not found");
+  if (!id) throw NotFound("node '" + name + "' not found");
   if (node_meta_[*id].origin == Origin::Live) fail("node '" + name + "' is live; it is read-only");
   return *id;
 }
 
 PodId Playground::require_pod(PodId id) const {
-  if (id >= state_->pod_count() || state_->pod(id).state == PodState::Succeeded) fail("pod " + std::to_string(id) + " not found");
+  if (id >= state_->pod_count() || state_->pod(id).state == PodState::Succeeded) throw NotFound("pod " + std::to_string(id) + " not found");
   return id;
 }
 
@@ -387,7 +387,7 @@ void Playground::set_node_price(const std::string& name, std::optional<std::int6
   std::lock_guard lock(mu_);
   // Price is the one editable field on a live node too (spec rule 4): no origin check here.
   const auto found = alive_node(name);
-  if (!found) fail("node '" + name + "' not found");
+  if (!found) throw NotFound("node '" + name + "' not found");
   const NodeId id = *found;
   check_price(cents);
   node_meta_[id].price = cents;

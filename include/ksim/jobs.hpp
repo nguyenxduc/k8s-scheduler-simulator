@@ -18,11 +18,6 @@
 
 namespace ksim {
 
-// Unknown job id. An InputError so generic handlers still work; the HTTP layer maps it to 404.
-struct NotFound : InputError {
-  using InputError::InputError;
-};
-
 struct SimulateRequest {
   std::string trace;  // sample | alibaba | generate
   std::uint32_t generate_pods = 0;  // generate only: 1..100,000

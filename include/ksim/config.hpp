@@ -17,6 +17,12 @@ struct InputError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Unknown job id, pod id or node name. An InputError so generic handlers still work; the HTTP
+// layer maps it to 404.
+struct NotFound : InputError {
+  using InputError::InputError;
+};
+
 struct AutoscalerConfig {
   bool enabled = false;
   std::uint32_t min_nodes = 0;

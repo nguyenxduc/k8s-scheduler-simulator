@@ -3,6 +3,7 @@
 #include "ksim/config.hpp"
 #include "ksim/generator.hpp"
 #include "ksim/metrics.hpp"
+#include "ksim/server.hpp"
 #include "ksim/simulator.hpp"
 #include "ksim/trace.hpp"
 
@@ -29,6 +30,8 @@ constexpr const char* kUsage =
     "  ksim run --cluster FILE --trace FILE --strategy FILE [--node-events FILE] [--out DIR]\n"
     "           [--check-invariants]\n"
     "  ksim compare --cluster FILE --trace FILE --strategy A --strategy B [...] [--node-events FILE]\n"
+    "  ksim serve [--port N] [--host ADDR] [--web-dir DIR] [--kube-proxy URL] [--cluster FILE]\n"
+    "             [--strategy FILE]\n"
     "  ksim --help\n";
 
 struct UsageError : std::runtime_error {
@@ -165,6 +168,24 @@ int cmd_compare(std::span<const std::string_view> args, std::ostream& out) {
   return 0;
 }
 
+int cmd_serve(std::span<const std::string_view> args, std::ostream& out) {
+  const Flags f(args, {"--port", "--host", "--web-dir", "--kube-proxy", "--cluster", "--strategy"}, {});
+  ServeOptions o;
+  const int port = f.integer<int>("--port", o.port);
+  if (port < 0 || port > 65535) throw UsageError("flag --port needs a value between 0 and 65535");
+  o.port = port;
+  o.host = f.optional("--host").value_or(o.host);
+  o.web_dir = f.optional("--web-dir").value_or(o.web_dir.string());
+  o.kube_proxy = f.optional("--kube-proxy");
+  o.cluster = f.optional("--cluster").value_or(o.cluster.string());
+  o.strategy = f.optional("--strategy").value_or(o.strategy.string());
+  const std::string host = o.host;
+  Server server(std::move(o));
+  out << "ksim serve: listening on http://" << host << ':' << server.bound_port() << "/" << std::endl;  // flushed: run() blocks
+  server.run();
+  return 0;
+}
+
 }  // namespace
 
 int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostream& err) {
@@ -179,6 +200,7 @@ int run_cli(std::span<const std::string_view> args, std::ostream& out, std::ostr
     if (command == "gen") return cmd_gen(rest, out);
     if (command == "run") return cmd_run(rest, out);
     if (command == "compare") return cmd_compare(rest, out);
+    if (command == "serve") return cmd_serve(rest, out);
     throw UsageError("unknown command '" + std::string(command) + "'");
   } catch (const UsageError& e) {
     err << "ksim: " << e.what() << '\n' << kUsage;

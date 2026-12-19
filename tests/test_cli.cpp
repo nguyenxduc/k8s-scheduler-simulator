@@ -91,6 +91,20 @@ TEST_F(CliTest, HelpExit0) {
   EXPECT_NE(r.out.find("ksim run"), std::string::npos);
 }
 
+TEST_F(CliTest, ServeUsageListed) {
+  EXPECT_NE(cli({"--help"}).out.find("ksim serve [--port N] [--host ADDR]"), std::string::npos);
+  for (std::vector<std::string> bad : std::vector<std::vector<std::string>>{
+           {"serve", "--bogus"}, {"serve", "--port"}, {"serve", "--port", "x"}, {"serve", "--port", "70000"}, {"serve", "--port", "-1"}}) {
+    CliRun r = cli(bad);
+    EXPECT_EQ(r.code, 2);
+    EXPECT_NE(r.err.find("ksim serve"), std::string::npos) << r.err;  // usage follows the error
+  }
+  CliRun r = cli({"serve", "--port", "0", "--cluster", path("missing.json"), "--strategy", kSrc + "/examples/strategy-default.json",
+                  "--web-dir", kSrc + "/web"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("missing.json"), std::string::npos) << r.err;
+}
+
 TEST_F(CliTest, CompareTable) {
   const std::string trace = gen_trace(100);
   CliRun r = cli({"compare", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
