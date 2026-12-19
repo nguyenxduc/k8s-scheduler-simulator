@@ -146,10 +146,48 @@
 </section>
 
 <section id="simulate" role="tabpanel" aria-labelledby="tab-simulate" hidden>
-  <div class="panel">
-    <h2>Simulate</h2>
-    <p>Strategy comparisons over a trace arrive in the next step.</p>
-  </div>
+  <section class="panel" aria-labelledby="h-sim-run">
+    <h2 id="h-sim-run">Compare strategies over a trace</h2>
+    <form id="form-sim" class="sim-form">
+      <fieldset>
+        <legend>Trace</legend>
+        <label class="inline"><input type="radio" name="trace" value="sample" checked> Bundled sample (2,000 pods)</label>
+        <label class="inline"><input type="radio" name="trace" value="alibaba"> Alibaba sample (20,000 pods; takes minutes)</label>
+        <label class="inline"><input type="radio" name="trace" value="generate"> Generate</label>
+        <label class="inline">Pods to generate <input name="generate_pods" type="number" min="1" max="100000" value="5000"></label>
+      </fieldset>
+      <fieldset>
+        <legend>Starting cluster</legend>
+        <label class="inline"><input type="checkbox" name="use_playground_nodes"> Use the playground's nodes (otherwise the bundled cluster)</label>
+      </fieldset>
+      <fieldset id="sim-strategies">
+        <legend>Strategies</legend>
+      </fieldset>
+      <div class="row sim-run">
+        <button type="submit" id="btn-sim-run">Run</button>
+        <button type="button" id="btn-sim-cancel" class="danger" disabled>Cancel</button>
+        <progress id="sim-progress" max="1" value="0" aria-label="Job progress"></progress>
+        <span id="sim-state" role="status"></span>
+      </div>
+    </form>
+    <p class="msg" id="msg-sim" role="status"></p>
+  </section>
+
+  <section class="panel" aria-labelledby="h-sim-compare">
+    <h2 id="h-sim-compare">Comparison</h2>
+    <div class="scroll"><table class="list" id="sim-table">
+      <thead><tr><th scope="col">strategy</th><th scope="col" class="num">scheduled</th><th scope="col" class="num">unschedulable</th>
+        <th scope="col" class="num">preemptions</th><th scope="col" class="num">pending_p99_ms</th><th scope="col" class="num">cpu_util</th>
+        <th scope="col" class="num">mem_util</th><th scope="col" class="num">nodes_peak</th><th scope="col" class="num">cost_usd</th>
+        <th scope="col" class="num">decision_p99_us</th><th scope="col" class="num">dp_fallbacks</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="note" id="sim-empty">Run a comparison to see results.</p>
+    <p class="note" id="sim-unpriced"></p>
+    <p class="note">Columns match <code>ksim compare</code>. cpu_util and mem_util are averages over the run (0–1). decision_p99_us is wall-clock time and varies between runs.</p>
+  </section>
+
+  <div class="charts" id="sim-charts"></div>
 </section>
 </main>
 
@@ -168,5 +206,7 @@
 
 <script src="app.js"></script>
 <script src="playground.js"></script>
+<script src="charts.js"></script>
+<script src="simulate.js"></script>
 </body>
 </html>

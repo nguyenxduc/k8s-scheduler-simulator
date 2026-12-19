@@ -126,3 +126,37 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.3); }
 .dot.watching { background: #4cc26a; }
 .dot.listing, .dot.reconnecting { background: #f5a623; }
 #explain-panel { margin-top: 1rem; scroll-margin-bottom: 5rem; }
+
+/* ---- Simulate tab ---- */
+#simulate { display: flex; flex-direction: column; gap: 1rem; }
+#simulate[hidden] { display: none; }
+.sim-form fieldset { border: 1px solid var(--line); border-radius: 4px; margin: 0 0 0.6rem; padding: 0.4rem 0.7rem 0.6rem; display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; align-items: center; }
+.sim-form legend { font-size: 0.85rem; font-weight: 600; color: var(--muted); padding: 0 0.3rem; }
+label.inline { flex-direction: row; align-items: center; gap: 0.35rem; color: var(--ink); font-size: 0.9rem; }
+label.inline input[type="number"] { width: 7rem; }
+.sim-run { align-items: center; }
+#sim-progress { width: 14rem; height: 0.9rem; }
+.key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 0.35rem; }
+#sim-table td, #sim-table th { white-space: nowrap; }
+#sim-table tr.cheapest > * { background: var(--chosen-bg); font-weight: 600; }
+.badge.ok { color: var(--ok); border-color: var(--ok); background: #fff; }
+#sim-unpriced .names { color: var(--ink); }
+
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+@media (max-width: 1100px) { .charts { grid-template-columns: minmax(0, 1fr); } }
+.chart-fig { margin: 0; }
+.chart-fig figcaption { font-weight: 600; margin-bottom: 0.4rem; }
+.legend { list-style: none; display: flex; flex-wrap: wrap; gap: 0.2rem 1rem; margin: 0 0 0.4rem; padding: 0; font-size: 0.82rem; color: #666666; }
+.chart-box { position: relative; }
+svg.chart { display: block; width: 100%; height: auto; overflow: visible; }
+svg.chart .gridline { stroke: #e7e7e7; stroke-width: 1; }
+svg.chart .axis { stroke: #c2c2c2; stroke-width: 1; }
+svg.chart .tick { fill: #666666; font-size: 11px; font-variant-numeric: tabular-nums; }
+svg.chart .series { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+svg.chart .crosshair { stroke: #666666; stroke-width: 1; }
+svg.chart .dot { stroke: #ffffff; stroke-width: 2; }
+.tooltip { position: absolute; top: 0.5rem; pointer-events: none; background: #fff; border: 1px solid rgba(11, 11, 11, 0.10); border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); padding: 0.35rem 0.55rem; font-size: 0.8rem; white-space: nowrap; z-index: 2; }
+.tooltip .tt-time { color: #666666; margin-bottom: 0.15rem; }
+.tooltip strong { font-variant-numeric: tabular-nums; }
+.chart-table { margin-top: 0.5rem; }
+.pager { align-items: center; margin-top: 0.3rem; }
