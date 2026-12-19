@@ -204,9 +204,12 @@ KubePod map_pod(const json& obj) {
     p.pod.labels = string_map(sub(meta, "labels"));
     p.pod.node_selector = string_map(sub(spec, "nodeSelector"));
     if (const auto it = spec.find("priority"); it != spec.end() && !it->is_null()) {
-      const auto v = it->get<std::int64_t>();
-      if (!std::in_range<std::int32_t>(v)) throw InputError("pod priority out of int32 range");
-      p.pod.priority = static_cast<std::int32_t>(v);
+      // Same checks as config.cpp: nlohmann would wrap uint64 and truncate floats silently.
+      const bool fits = it->is_number_unsigned()  ? std::in_range<std::int32_t>(it->get<std::uint64_t>())
+                        : it->is_number_integer() ? std::in_range<std::int32_t>(it->get<std::int64_t>())
+                                                  : false;
+      if (!fits) throw InputError("pod priority must be an integer in int32 range");
+      p.pod.priority = it->get<std::int32_t>();
     }
 
     Resources sum, init_max;

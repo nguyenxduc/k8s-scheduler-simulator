@@ -130,3 +130,17 @@ TEST(KubeMapping, MalformedListAndPriority) {
   j["spec"]["priority"] = -2147483648LL;
   EXPECT_EQ(map_pod(j).pod.priority, INT32_MIN);
 }
+
+TEST(KubeMapping, PriorityRejectsUnsignedOverflowAndFloats) {
+  auto j = load("pod.json");
+  j["spec"]["priority"] = 18446744073709551615u;
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = 2147483648u;
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = 1.5;
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = 1e30;
+  EXPECT_THROW(map_pod(j), InputError);
+  j["spec"]["priority"] = 2147483647u;
+  EXPECT_EQ(map_pod(j).pod.priority, INT32_MAX);
+}
