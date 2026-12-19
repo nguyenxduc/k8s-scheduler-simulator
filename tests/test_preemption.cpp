@@ -152,3 +152,16 @@ TEST_F(PreemptionTest, DpHugeNeedIsTooLarge) {
   EXPECT_TRUE(r.too_large);
   EXPECT_FALSE(r.victims.has_value());
 }
+
+TEST_F(PreemptionTest, NonEvictablePodsAreNeverVictims) {
+  ClusterState fixed({});
+  fixed.add_node(NodeSpec{.name = "n", .allocatable = {4000, 8192}}, 0);
+  for (int i = 0; i < 4; ++i) {
+    Pod p = preemptor(1000, 0);
+    p.evictable = false;
+    fixed.bind(fixed.add_pod(p), 0, 0);
+  }
+  const Pod high = preemptor(1000, 10);
+  EXPECT_EQ(victims_greedy(fixed, high, 0), std::nullopt);
+  EXPECT_EQ(victims_dp(fixed, high, 0, dp).victims, std::nullopt);
+}

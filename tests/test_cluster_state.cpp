@@ -135,3 +135,56 @@ TEST_F(ClusterStateTest, ListenerCalledOnBind) {
   state.bind(p, 1, 0);
   EXPECT_EQ(seen, (std::vector<NodeId>{1}));
 }
+
+TEST(ClusterStateCustomTest, CustomNodeHasNoTypeAndKeepsName) {
+  ClusterState s({});
+  NodeId n = s.add_node(NodeSpec{.name = "worker-1", .allocatable = {4000, 8192}}, 0);
+  EXPECT_EQ(s.node(n).name, "worker-1");
+  EXPECT_EQ(s.node(n).type_index, kNoNodeType);
+  EXPECT_THROW(s.add_node(NodeSpec{.name = "worker-1", .allocatable = {1, 1}}, 0), std::invalid_argument);
+}
+
+TEST(ClusterStateCustomTest, UpdateNodeReindexesZone) {
+  ClusterState s({});
+  NodeId n = s.add_node(NodeSpec{.name = "w", .allocatable = {4000, 8192}, .labels = {{"zone", "a"}}}, 0);
+  Pod p = make_pod({100, 100});
+  p.labels = {{"app", "x"}};
+  PodId id = s.add_pod(p);
+  s.bind(id, n, 0);
+  const KeyValue app{"app", "x"};
+  EXPECT_EQ(s.anti_affinity_count("zone", "a", app), 1);
+  s.update_node(n, NodeSpec{.name = "w", .allocatable = {2000, 4096}, .labels = {{"zone", "b"}}});
+  EXPECT_EQ(s.anti_affinity_count("zone", "a", app), 0);
+  EXPECT_EQ(s.anti_affinity_count("zone", "b", app), 1);
+  EXPECT_EQ(s.total_allocatable(), (Resources{2000, 4096}));
+  EXPECT_EQ(s.check_invariants(), std::nullopt);
+}
+
+TEST(ClusterStateCustomTest, ForcedBindOvercommitsOnlyAllowedNodes) {
+  ClusterState s({});
+  NodeId open = s.add_node(NodeSpec{.name = "open", .allocatable = {1000, 4096}, .allow_overcommit = true}, 0);
+  PodId a = s.add_pod(make_pod({800, 100}));
+  PodId b = s.add_pod(make_pod({800, 100}));
+  s.bind(a, open, 0, true);
+  s.bind(b, open, 0, true);
+  EXPECT_EQ(s.free(open).cpu_m, -600);
+  EXPECT_EQ(s.check_invariants(), std::nullopt);
+
+  NodeId strict = s.add_node(NodeSpec{.name = "strict", .allocatable = {1000, 4096}}, 0);
+  PodId c = s.add_pod(make_pod({2000, 100}));
+  EXPECT_THROW(s.bind(c, strict, 0, true), std::logic_error);
+}
+
+TEST(ClusterStateCustomTest, RetirePendingAndRunning) {
+  ClusterState s({});
+  NodeId n = s.add_node(NodeSpec{.name = "w", .allocatable = {4000, 8192}}, 0);
+  PodId pending = s.add_pod(make_pod({100, 100}));
+  PodId running = s.add_pod(make_pod({500, 100}));
+  s.bind(running, n, 0);
+  s.retire(pending);
+  EXPECT_EQ(s.pod(pending).state, PodState::Succeeded);
+  s.retire(running);
+  EXPECT_EQ(s.pod(running).state, PodState::Succeeded);
+  EXPECT_EQ(s.free(n), (Resources{4000, 8192}));
+  EXPECT_EQ(s.check_invariants(), std::nullopt);
+}

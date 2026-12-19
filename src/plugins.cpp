@@ -24,7 +24,9 @@ bool filter_node_selector(const ClusterState& state, const Pod& pod, NodeId node
 bool filter_taint_toleration(const ClusterState& state, const Pod& pod, NodeId node) {
   const auto& taints = state.node(node).taints;
   return std::all_of(taints.begin(), taints.end(), [&](const KeyValue& taint) {
-    return std::find(pod.tolerations.begin(), pod.tolerations.end(), taint) != pod.tolerations.end();
+    return std::any_of(pod.tolerations.begin(), pod.tolerations.end(), [&](const KeyValue& t) {
+      return t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
+    });
   });
 }
 

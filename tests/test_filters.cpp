@@ -102,3 +102,14 @@ TEST_F(FilterTest, NonResourceFiltersIgnoreResources) {
   EXPECT_TRUE(passes_non_resource_filters(state, p, n0));
   EXPECT_FALSE(passes_all_filters(state, p, n0));
 }
+
+TEST_F(FilterTest, TolerationWildcards) {
+  // n2 carries taint dedicated=gpu.
+  Pod& p = pod();
+  p.tolerations = {{"dedicated", "*"}};
+  EXPECT_TRUE(filter_taint_toleration(state, p, n2));
+  p.tolerations = {{"*", "*"}};
+  EXPECT_TRUE(filter_taint_toleration(state, p, n2));
+  p.tolerations = {{"dedicated", "other"}};
+  EXPECT_FALSE(filter_taint_toleration(state, p, n2));
+}

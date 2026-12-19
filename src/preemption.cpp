@@ -12,7 +12,7 @@ namespace {
 std::vector<PodId> eligible_victims(const ClusterState& state, const Pod& preemptor, NodeId node) {
   std::vector<PodId> eligible;
   for (PodId p : state.node(node).pods) {
-    if (state.pod(p).priority < preemptor.priority) eligible.push_back(p);
+    if (state.pod(p).evictable && state.pod(p).priority < preemptor.priority) eligible.push_back(p);
   }
   return eligible;
 }

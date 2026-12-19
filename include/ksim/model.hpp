@@ -8,6 +8,8 @@
 
 namespace ksim {
 
+inline constexpr std::uint32_t kNoNodeType = UINT32_MAX;  // node not made from a NodeType
+
 enum class PodState { Pending, Running, Succeeded };
 
 // Required anti-affinity of the incoming pod: it must not share a topology domain
@@ -27,6 +29,7 @@ struct Pod {
   Labels node_selector;
   std::vector<KeyValue> tolerations;
   std::optional<AntiAffinity> anti_affinity;
+  bool evictable = true;  // false: preemption never picks it as a victim
 
   // Runtime state.
   PodState state = PodState::Pending;
@@ -47,6 +50,16 @@ struct NodeType {
   std::vector<std::string> zones;  // nodes of this type get zone labels round-robin
 };
 
+// A node described directly (live cluster), not drawn from a NodeType.
+struct NodeSpec {
+  std::string name;
+  Resources allocatable{};
+  Labels labels{};
+  std::vector<KeyValue> taints{};
+  bool schedulable = true;
+  bool allow_overcommit = false;
+};
+
 struct Node {
   NodeId id = 0;
   std::string name;
@@ -57,6 +70,7 @@ struct Node {
   std::vector<KeyValue> taints;
   bool alive = true;
   bool schedulable = true;
+  bool allow_overcommit = false;  // live nodes may hold more than allocatable (forced binds)
   std::vector<PodId> pods;
   SimTime added_ms = 0;
   SimTime removed_ms = -1;

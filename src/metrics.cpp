@@ -47,6 +47,7 @@ Summary Metrics::finish(const ClusterState& state, SimTime end_ms, double wall_t
   for (NodeId n = 0; n < state.node_count(); ++n) {
     const Node& node = state.node(n);
     const SimTime until = node.removed_ms >= 0 ? node.removed_ms : end_ms;
+    if (node.type_index == kNoNodeType) continue;  // live nodes carry no price
     cents_ms += std::max<SimTime>(0, until - node.added_ms) * state.types()[node.type_index].hourly_cost_cents;
   }
   s.cost_dollars = static_cast<double>(cents_ms) / 3'600'000.0 / 100.0;

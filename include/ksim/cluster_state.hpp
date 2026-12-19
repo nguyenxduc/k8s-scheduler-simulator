@@ -20,13 +20,20 @@ class ClusterState {
 
   // Name "<type>-<id>"; zone label assigned round-robin from the type's zones.
   NodeId add_node(std::uint32_t type_index, SimTime now);
+  // A node with exactly this name and shape; type_index = kNoNodeType. Throws
+  // std::invalid_argument if an alive node already has the name.
+  NodeId add_node(const NodeSpec& spec, SimTime now);
+  // Replaces allocatable, labels, taints, schedulable and allow_overcommit.
+  void update_node(NodeId id, const NodeSpec& spec);
   // Assigns id = index (overwrites pod.id).
   PodId add_pod(Pod pod);
 
   // Throws std::logic_error if the pod is not Pending, the node is dead, or it does not fit.
-  void bind(PodId pod, NodeId node, SimTime now);
+  // `force` skips only the fit check, and only on a node with allow_overcommit.
+  void bind(PodId pod, NodeId node, SimTime now, bool force = false);
   void unbind(PodId pod);  // Running -> Pending, generation++
   void finish(PodId pod);  // Running -> Succeeded
+  void retire(PodId pod);  // Pending or Running -> Succeeded
   // Unbinds every pod on the node (ascending id) and marks it dead. Returns those pods.
   std::vector<PodId> fail_node(NodeId node, SimTime now);
   // Throws std::logic_error unless the node is alive and empty.

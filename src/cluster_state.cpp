@@ -40,18 +40,54 @@ NodeId ClusterState::add_node(std::uint32_t type_index, SimTime now) {
   return nodes_.back().id;
 }
 
+NodeId ClusterState::add_node(const NodeSpec& spec, SimTime now) {
+  for (const Node& n : nodes_) {
+    if (n.alive && n.name == spec.name) throw std::invalid_argument("add_node: duplicate node name " + spec.name);
+  }
+  Node node;
+  node.id = static_cast<NodeId>(nodes_.size());
+  node.name = spec.name;
+  node.type_index = kNoNodeType;
+  node.allocatable = spec.allocatable;
+  node.labels = spec.labels;
+  node.taints = spec.taints;
+  node.schedulable = spec.schedulable;
+  node.allow_overcommit = spec.allow_overcommit;
+  node.added_ms = now;
+  total_allocatable_ += node.allocatable;
+  nodes_.push_back(std::move(node));
+  ++alive_count_;
+  notify(nodes_.back().id);
+  return nodes_.back().id;
+}
+
+void ClusterState::update_node(NodeId id, const NodeSpec& spec) {
+  Node& node = nodes_.at(id);
+  for (PodId p : node.pods) index_pod(pods_[p], id, -1);  // labels may change the domains
+  if (node.alive) total_allocatable_ -= node.allocatable;
+  node.allocatable = spec.allocatable;
+  node.labels = spec.labels;
+  node.taints = spec.taints;
+  node.schedulable = spec.schedulable;
+  node.allow_overcommit = spec.allow_overcommit;
+  if (node.alive) total_allocatable_ += node.allocatable;
+  for (PodId p : node.pods) index_pod(pods_[p], id, +1);
+  ++node.generation;
+  notify(id);
+}
+
 PodId ClusterState::add_pod(Pod pod) {
   pod.id = static_cast<PodId>(pods_.size());
   pods_.push_back(std::move(pod));
   return pods_.back().id;
 }
 
-void ClusterState::bind(PodId pod_id, NodeId node_id, SimTime now) {
+void ClusterState::bind(PodId pod_id, NodeId node_id, SimTime now, bool force) {
   Pod& pod = pods_.at(pod_id);
   Node& node = nodes_.at(node_id);
   if (pod.state != PodState::Pending) throw std::logic_error("bind: pod " + std::to_string(pod_id) + " is not pending");
   if (!node.alive) throw std::logic_error("bind: node " + node.name + " is dead");
-  if (!fits_in(pod.requests, free(node_id))) {
+  if (!(force && node.allow_overcommit) && !fits_in(pod.requests, free(node_id))) {
     throw std::logic_error("bind: pod " + std::to_string(pod_id) + " does not fit on " + node.name);
   }
   pod.state = PodState::Running;
@@ -92,6 +128,11 @@ void ClusterState::unbind(PodId pod_id) {
 
 void ClusterState::finish(PodId pod_id) {
   release(pod_id);
+  pods_[pod_id].state = PodState::Succeeded;
+}
+
+void ClusterState::retire(PodId pod_id) {
+  if (pods_.at(pod_id).state == PodState::Running) release(pod_id);
   pods_[pod_id].state = PodState::Succeeded;
 }
 
@@ -178,7 +219,7 @@ std::optional<std::string> ClusterState::check_invariants() const {
       sum += pod.requests;
     }
     if (sum != node.allocated) return "node " + node.name + " allocation does not match its pods";
-    if (!fits_in(node.allocated, node.allocatable)) return "node " + node.name + " is over-allocated";
+    if (!node.allow_overcommit && !fits_in(node.allocated, node.allocatable)) return "node " + node.name + " is over-allocated";
   }
   for (const Pod& pod : pods_) {
     if (pod.state == PodState::Running) {
