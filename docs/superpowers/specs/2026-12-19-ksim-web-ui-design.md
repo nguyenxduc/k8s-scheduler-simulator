@@ -141,7 +141,8 @@ The user runs `kubectl proxy` themselves.
   - Node: `status.allocatable` cpu and memory, `metadata.labels`, `spec.taints` with effect
     `NoSchedule` or `NoExecute`, `spec.unschedulable` maps to `schedulable = false`.
   - Pod: requests summed over `spec.containers` (init containers: the max of those and the
-    sum, as Kubernetes does), `spec.priority`, `spec.nodeSelector`, `spec.tolerations`, labels,
+    sum, as Kubernetes does; native sidecar init containers, `restartPolicy: Always`, add to the
+    sum and to every init container after them), `spec.priority`, `spec.nodeSelector`, `spec.tolerations`, labels,
     `spec.nodeName` (bound if set). Pods in phase `Succeeded` or `Failed` hold no resources
     and are dropped. Required pod anti-affinity with one `matchLabels` term and topology key
     `kubernetes.io/hostname` or `topology.kubernetes.io/zone` maps to the engine's
@@ -150,7 +151,8 @@ The user runs `kubectl proxy` themselves.
     exponents (`1e9`). CPU rounds up to millicores; memory requests round up and allocatable
     rounds down to MiB, so ksim never thinks a pod fits when it doesn't.
   - Tolerations: `Equal` matches key and value; `Exists` with a key matches any value; no key
-    with `Exists` tolerates every taint. The engine's toleration check is extended to match
+    with `Exists` tolerates every taint. A toleration with an effect matches only taints with
+    that effect (an empty effect matches both); the mapping carries a NoExecute effect in the key. The engine's toleration check is extended to match
     (today it supports exact key=value only).
   - Pods with no requests count as zero; the engine must accept that without breaking
     invariants.
@@ -166,7 +168,7 @@ The user runs `kubectl proxy` themselves.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/state` | Nodes, pods, strategy, sync status, `version`. `?since=<version>` returns `304` when unchanged |
+| `GET /api/state` | Nodes, pods, strategy, sync status, `version`, agreement counts and the last 500 disagreements. `?since=<version>` returns `304` when unchanged; while sync runs it returns only `{"unchanged": true, "version", "sync", "agreement"}` instead, since sync status changes without a version bump |
 | `POST /api/nodes` | Add a local node (size, labels, taints, or a node type from the loaded cluster) |
 | `DELETE /api/nodes/{name}` | Remove a local node; its pods go back to pending |
 | `POST /api/pods` | Add a local pod |

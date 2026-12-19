@@ -155,11 +155,12 @@ docker run --rm -v "$PWD/results:/app/results" ksim run --cluster examples/clust
 
 docker run --rm --entrypoint ksim_bench ksim   # micro-benchmarks
 
-docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
+docker run --rm --init -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
 ```
 
 In the container `ksim serve` must listen on `0.0.0.0` for Docker's port mapping to reach it;
-`-p 127.0.0.1:3000:3000` still publishes it on the host's loopback only. Map the same port
+`-p 127.0.0.1:3000:3000` still publishes it on the host's loopback only. `--init` runs a small
+init process as PID 1 so Ctrl+C and `docker stop` stop the server at once. Map the same port
 number on both sides: the server accepts only `localhost`, `127.0.0.1` or `[::1]` with its own
 port in the `Host` header.
 
@@ -168,8 +169,8 @@ path. From a container, the one path tested (Docker Desktop on Windows, `kubectl
 WSL2 Ubuntu 24.04) is:
 
 ```bash
-kubectl proxy --port 8001 --accept-hosts='^host\.docker\.internal$'
-docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0 \
+kubectl proxy --port 8001 --accept-hosts='^host\.docker\.internal$' --reject-methods='^(POST|PUT|PATCH|DELETE)$'
+docker run --rm --init -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0 \
        --kube-proxy http://host.docker.internal:8001
 ```
 
@@ -179,8 +180,9 @@ Without `--accept-hosts` it rejects the request's `Host: host.docker.internal` w
 `403 Forbidden`, and the Live sync panel shows `node list: HTTP 403`. The flag replaces the
 default allow-list (`localhost`, `127.0.0.1`, `[::1]`), so this proxy then serves only that
 name; native ksim needs its own proxy on another port. **What it exposes:** every container on
-that Docker Desktop can now reach the proxy and act on the cluster with your credentials, not
-just ksim. Stop the proxy when you are done. `--network host` did not work there: on Docker
+that Docker Desktop can now reach the proxy and read the cluster with your credentials, not
+just ksim; `--reject-methods` makes the proxy refuse writes (ksim sends only `GET`). Stop the
+proxy when you are done. `--network host` did not work there: on Docker
 Desktop the container shares the Docker VM's network, not the WSL distribution's, so its
 127.0.0.1:8001 is not the proxy.
 
