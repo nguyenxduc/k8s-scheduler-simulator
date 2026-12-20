@@ -40,7 +40,20 @@ Every number below comes from a command listed in [docs/results.md](docs/results
                        Metrics: summary.json, timeline.csv, log-bucket histograms
 ```
 
-The engine (`ksim_core`) does no I/O. Only the config/trace readers and the CLI touch files.
+`ksim serve` wraps the same engine in a local web layer:
+
+```
+ browser (web/*.js) ──HTTP JSON──► Server (cpp-httplib, 127.0.0.1; Host/Origin/Content-Type checks)
+                                     ├─► Playground: interactive ClusterState + Scheduler::explain,
+                                     │   history, snapshots, kubectl import, ksim-vs-kube predictions
+                                     ├─► KubeSync: list-then-watch threads ──GET only──► kubectl proxy
+                                     │   └─ feeds live nodes and pods into the Playground
+                                     └─► JobRunner: background Simulator runs for the Simulate tab
+```
+
+The scheduling engine (event loop, queue, scheduler, cluster state, autoscaler) does no I/O.
+Files are touched only by the config/trace readers, the CLI, Simulate jobs (traces) and
+`Server` (the static `web/` files); the network only by `Server` and `KubeSync`.
 
 ## Algorithms and why
 
@@ -234,4 +247,4 @@ nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemptio
 - **Live sync and HTTP API:** sync runs against an in-process fake Kubernetes API server (list, chunked watch, bookmarks, `410 Gone` then relist, dropped connections) and asserts that only `GET` was sent. API tests start the server on an ephemeral port and check each endpoint's success and error paths, including malformed and oversized bodies.
 - **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded, sync, server and playground tests, MSVC with `/W4 /WX`, and a Docker job that builds the image, runs the comparison, then starts `ksim serve` in the container and requests `/api/state`.
 
-Design notes: [the spec](docs/superpowers/specs/2026-12-18-k8s-scheduler-simulator-design.md).
+Design notes: [the simulator spec](docs/superpowers/specs/2026-12-18-k8s-scheduler-simulator-design.md) and [the web UI and live sync spec](docs/superpowers/specs/2026-12-19-ksim-web-ui-design.md).
