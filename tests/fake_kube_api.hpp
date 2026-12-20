@@ -108,6 +108,23 @@ class FakeKubeApi {
     cv_.notify_all();
   }
 
+  // From now on every watch stream of `kind` ends cleanly as soon as it opens.
+  void end_watches_at_once(const std::string& kind) {
+    {
+      std::lock_guard lock(mu_);
+      ended_upto_[kind] = UINT64_MAX;
+    }
+    cv_.notify_all();
+  }
+
+  // Watch streams of `kind` that reached the handler. The request log counts a watch earlier,
+  // before the handler has opened its stream.
+  std::uint64_t streams(const std::string& kind) const {
+    std::lock_guard lock(mu_);
+    const auto it = streams_.find(kind);
+    return it == streams_.end() ? 0 : it->second;
+  }
+
   std::vector<Request> log() const {
     std::lock_guard lock(mu_);
     return log_;

@@ -10,6 +10,8 @@
 #include <climits>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <regex>
 #include <string_view>
 #include <utility>
 
@@ -284,6 +286,20 @@ Server::Server(ServeOptions options)
       http_(std::make_unique<httplib::Server>()) {
   if (!http_->set_mount_point("/", opt_.web_dir.string())) fail(opt_.web_dir.string() + ":0: web directory not found");
   http_->set_payload_max_length(kMaxBody);
+  // Each connection holds a worker until it sends a whole request or times out. A large
+  // ceiling (threads start on demand and exit when idle) keeps a few hundred stalled
+  // connections from starving the API. shortcut: thread per connection, so thousands of
+  // stalled sockets still would; move to an event loop if that ever matters on localhost.
+  http_->new_task_queue = [] { return new httplib::ThreadPool(CPPHTTPLIB_THREAD_POOL_COUNT, 1024); };
+  // httplib's default SO_REUSEPORT lets a second server bind the same port and take half the
+  // requests. Allow only a quick restart (TIME_WAIT) on POSIX; on Windows refuse sharing.
+  http_->set_socket_options([](socket_t sock) {
+#ifdef _WIN32
+    httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+    httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+  });
   routes();
   port_ = opt_.port == 0 ? http_->bind_to_any_port(opt_.host) : (http_->bind_to_port(opt_.host, opt_.port) ? opt_.port : -1);
   if (port_ < 0) fail("cannot listen on " + opt_.host + ":" + std::to_string(opt_.port));
@@ -332,10 +348,26 @@ void Server::start_sync(const std::string& proxy_url) {
 
 void Server::routes() {
   httplib::Server& h = *http_;
+  // Every API route and its method, so a known path asked with another method gets 405.
+  auto table = std::make_shared<std::vector<std::pair<std::regex, std::string>>>();
+  auto route = [table](const char* method, const std::string& pattern) {
+    table->emplace_back(std::regex(pattern), method);
+    return pattern;
+  };
 
   // Errors are JSON: whatever set a status >= 400 without a body (no route, 413, 403) gets one.
-  h.set_error_handler([](const Request&, Response& res) {
+  h.set_error_handler([table](const Request& req, Response& res) {
     if (!res.body.empty()) return;
+    if (res.status == httplib::StatusCode::NotFound_404) {
+      std::string allow;
+      for (const auto& [re, method] : *table) {
+        if (std::regex_match(req.path, re)) allow += (allow.empty() ? "" : ", ") + method;
+      }
+      if (!allow.empty()) {
+        res.status = httplib::StatusCode::MethodNotAllowed_405;
+        res.set_header("Allow", allow);
+      }
+    }
     reply(res, {{"error", res.status == httplib::StatusCode::PayloadTooLarge_413 ? std::string("request body is larger than 50 MB")
                                                                                  : std::string(httplib::status_message(res.status))}});
   });
@@ -383,6 +415,7 @@ void Server::routes() {
     } catch (const json::exception& e) {  // a shape the checks above missed is still bad input
       status = 400;
       message = e.what();
+      if (const auto at = message.find("] "); at != std::string::npos) message.erase(0, at + 2);  // "[json.exception...] "
     } catch (const std::exception& e) {
       message = e.what();
     } catch (...) {
@@ -391,7 +424,7 @@ void Server::routes() {
     reply(res, {{"error", message}});
   });
 
-  h.Get("/api/state", [this](const Request& req, Response& res) {
+  h.Get(route("GET", "/api/state"), [this](const Request& req, Response& res) {
     std::optional<std::uint64_t> since;
     if (req.has_param("since")) since = parse_uint<std::uint64_t>(req.get_param_value("since"), "since");
     json sync = {{"state", "disconnected"}};
@@ -419,7 +452,7 @@ void Server::routes() {
     reply(res, st);
   });
 
-  h.Post("/api/nodes", [this](const Request& req, Response& res) {
+  h.Post(route("POST", "/api/nodes"), [this](const Request& req, Response& res) {
     const json b = body_object(req);
     NodeId id = 0;
     if (const json* type = field(b, "type")) {
@@ -431,34 +464,34 @@ void Server::routes() {
     }
     reply(res, {{"id", id}});
   });
-  h.Delete(R"(/api/nodes/([^/]+))", [this](const Request& req, Response& res) {
+  h.Delete(route("DELETE", R"(/api/nodes/(.+))"), [this](const Request& req, Response& res) {
     pg_.remove_local_node(req.matches[1].str());
     ok(res);
   });
-  h.Put(R"(/api/nodes/([^/]+)/price)", [this](const Request& req, Response& res) {
+  h.Put(route("PUT", R"(/api/nodes/(.+)/price)"), [this](const Request& req, Response& res) {
     const json b = body_object(req);
     pg_.set_node_price(req.matches[1].str(), as_price(required(b, "hourly_cost_cents", "body")));
     ok(res);
   });
 
-  h.Post("/api/pods", [this](const Request& req, Response& res) {
+  h.Post(route("POST", "/api/pods"), [this](const Request& req, Response& res) {
     const json b = body_object(req);
     std::string name = as_string(required(b, "name", "pod"), "name");
     reply(res, {{"id", pg_.add_local_pod(pod_spec(b), std::move(name))}});
   });
-  h.Delete(R"(/api/pods/([^/]+))", [this](const Request& req, Response& res) {
+  h.Delete(route("DELETE", R"(/api/pods/([^/]+))"), [this](const Request& req, Response& res) {
     pg_.remove_local_pod(pod_id(req));
     ok(res);
   });
-  h.Post(R"(/api/pods/([^/]+)/schedule)", [this](const Request& req, Response& res) {
+  h.Post(route("POST", R"(/api/pods/([^/]+)/schedule)"), [this](const Request& req, Response& res) {
     const Explanation ex = pg_.schedule(pod_id(req));
     reply(res, explanation_json(ex, Names{pg_}));
   });
-  h.Post(R"(/api/pods/([^/]+)/explain)", [this](const Request& req, Response& res) {
+  h.Post(route("POST", R"(/api/pods/([^/]+)/explain)"), [this](const Request& req, Response& res) {
     const Explanation ex = pg_.explain(pod_id(req));
     reply(res, explanation_json(ex, Names{pg_}));
   });
-  h.Get(R"(/api/pods/([^/]+)/history)", [this](const Request& req, Response& res) {
+  h.Get(route("GET", R"(/api/pods/([^/]+)/history)"), [this](const Request& req, Response& res) {
     const std::vector<Attempt> attempts = pg_.history(pod_id(req));
     const Names names{pg_};
     json out = json::array();
@@ -468,26 +501,26 @@ void Server::routes() {
     reply(res, out);
   });
 
-  h.Put("/api/strategy", [this](const Request& req, Response& res) {
+  h.Put(route("PUT", "/api/strategy"), [this](const Request& req, Response& res) {
     check_depth(req.body);
     pg_.set_strategy(parse_strategy_config(req.body, "strategy"));
     ok(res);
   });
-  h.Post("/api/reset", [this](const Request&, Response& res) {
+  h.Post(route("POST", "/api/reset"), [this](const Request&, Response& res) {
     pg_.reset_local();
     ok(res);
   });
-  h.Get("/api/snapshot", [this](const Request&, Response& res) { reply(res, pg_.export_snapshot()); });
-  h.Post("/api/snapshot", [this](const Request& req, Response& res) {
+  h.Get(route("GET", "/api/snapshot"), [this](const Request&, Response& res) { reply(res, pg_.export_snapshot()); });
+  h.Post(route("POST", "/api/snapshot"), [this](const Request& req, Response& res) {
     pg_.import_snapshot(body_json(req));
     ok(res);
   });
-  h.Post("/api/import/kubectl", [this](const Request& req, Response& res) {
+  h.Post(route("POST", "/api/import/kubectl"), [this](const Request& req, Response& res) {
     pg_.import_kubectl(body_json(req));
     ok(res);
   });
 
-  h.Post("/api/sync/start", [this](const Request& req, Response& res) {
+  h.Post(route("POST", "/api/sync/start"), [this](const Request& req, Response& res) {
     std::optional<std::string> url = opt_.kube_proxy;
     if (!req.body.empty()) {
       const json b = body_object(req);
@@ -497,7 +530,7 @@ void Server::routes() {
     start_sync(*url);
     ok(res);
   });
-  h.Post("/api/sync/stop", [this](const Request&, Response& res) {
+  h.Post(route("POST", "/api/sync/stop"), [this](const Request&, Response& res) {
     std::lock_guard lock(mu_);
     if (sync_) {
       sync_->stop();  // drops every live object
@@ -506,7 +539,7 @@ void Server::routes() {
     ok(res);
   });
 
-  h.Post("/api/simulate", [this](const Request& req, Response& res) {
+  h.Post(route("POST", "/api/simulate"), [this](const Request& req, Response& res) {
     const json b = body_object(req);
     SimulateRequest r;
     r.trace = as_string(required(b, "trace", "simulate"), "trace");
@@ -535,8 +568,8 @@ void Server::routes() {
     }
     reply(res, {{"id", id}});
   });
-  h.Get(R"(/api/jobs/([^/]+))", [this](const Request& req, Response& res) { reply(res, job_json(jobs_.status(req.matches[1].str()))); });
-  h.Delete(R"(/api/jobs/([^/]+))", [this](const Request& req, Response& res) {
+  h.Get(route("GET", R"(/api/jobs/([^/]+))"), [this](const Request& req, Response& res) { reply(res, job_json(jobs_.status(req.matches[1].str()))); });
+  h.Delete(route("DELETE", R"(/api/jobs/([^/]+))"), [this](const Request& req, Response& res) {
     jobs_.cancel(req.matches[1].str());
     ok(res);
   });

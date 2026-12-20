@@ -55,6 +55,16 @@ json object_or_empty(const json& obj, const char* key, std::string_view source) 
   return *it;
 }
 
+// A typo such as "placment" would otherwise be dropped silently and the default used.
+void reject_unknown_keys(const json& obj, std::initializer_list<const char*> known, const std::string& where,
+                         std::string_view source) {
+  for (const auto& [key, value] : obj.items()) {
+    if (std::none_of(known.begin(), known.end(), [&](const char* k) { return key == k; })) {
+      fail(source, "unknown field '" + where + key + "'");
+    }
+  }
+}
+
 void require_one_of(const std::string& value, std::initializer_list<const char*> allowed, const char* field,
                     std::string_view source) {
   if (std::none_of(allowed.begin(), allowed.end(), [&](const char* a) { return value == a; })) {
@@ -136,6 +146,10 @@ ClusterConfig parse_cluster_config(std::string_view text, std::string_view sourc
 
 StrategyConfig parse_strategy_config(std::string_view text, std::string_view source) {
   const json j = parse_object(text, source);
+  reject_unknown_keys(j,
+                      {"name", "placement", "search", "sample_percent", "score_weights", "preemption", "autoscaler", "dp",
+                       "backoff", "threads", "seed", "timeline_interval_ms"},
+                      "", source);
   StrategyConfig s;
   s.name = get_or<std::string>(j, "name", s.name, source);
   s.placement = get_or<std::string>(j, "placement", s.placement, source);
@@ -146,6 +160,7 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   if (s.sample_percent < 1 || s.sample_percent > 100) fail(source, "field 'sample_percent' must be 1..100");
 
   const json w = object_or_empty(j, "score_weights", source);
+  reject_unknown_keys(w, {"least_allocated", "most_allocated", "balanced_allocation"}, "score_weights.", source);
   s.score_weights.least_allocated = get_or<std::int64_t>(w, "least_allocated", s.score_weights.least_allocated, source);
   s.score_weights.most_allocated = get_or<std::int64_t>(w, "most_allocated", s.score_weights.most_allocated, source);
   s.score_weights.balanced_allocation =
@@ -163,6 +178,8 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   require_one_of(s.autoscaler, {"greedy", "dp-cover"}, "autoscaler", source);
 
   const json dp = object_or_empty(j, "dp", source);
+  reject_unknown_keys(dp, {"preempt_cpu_unit_m", "preempt_mem_unit_mib", "autoscale_cpu_unit_m", "autoscale_mem_unit_mib", "max_cells"},
+                      "dp.", source);
   s.dp.preempt_cpu_unit_m = get_or<std::int64_t>(dp, "preempt_cpu_unit_m", s.dp.preempt_cpu_unit_m, source);
   s.dp.preempt_mem_unit_mib = get_or<std::int64_t>(dp, "preempt_mem_unit_mib", s.dp.preempt_mem_unit_mib, source);
   s.dp.autoscale_cpu_unit_m = get_or<std::int64_t>(dp, "autoscale_cpu_unit_m", s.dp.autoscale_cpu_unit_m, source);
@@ -180,6 +197,7 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   require_at_most(s.dp.max_cells, 1'000'000'000, "max_cells", source);
 
   const json b = object_or_empty(j, "backoff", source);
+  reject_unknown_keys(b, {"initial_ms", "max_ms"}, "backoff.", source);
   s.backoff.initial_ms = get_or<SimTime>(b, "initial_ms", s.backoff.initial_ms, source);
   s.backoff.max_ms = get_or<SimTime>(b, "max_ms", s.backoff.max_ms, source);
   require_positive(s.backoff.initial_ms, "initial_ms", source);

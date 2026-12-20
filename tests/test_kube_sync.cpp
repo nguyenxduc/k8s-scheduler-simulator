@@ -114,13 +114,28 @@ TEST(LineBufferTest, SplitsAcrossChunksAndJoinsMany) {
   EXPECT_TRUE(b.feed("").empty());
 }
 
+// A stream that never sends a newline must not grow without bound.
+TEST(LineBufferTest, LineLongerThanTheCapOverflows) {
+  LineBuffer b(8);
+  EXPECT_EQ(b.feed("12345678\n"), std::vector<std::string>{"12345678"});
+  EXPECT_TRUE(b.feed("1234").empty());
+  EXPECT_FALSE(b.overflowed());
+  EXPECT_TRUE(b.feed("56789").empty());
+  EXPECT_TRUE(b.overflowed());
+  EXPECT_TRUE(b.feed("\nnext\n").empty()) << "stays stopped";
+
+  LineBuffer one(8);
+  EXPECT_TRUE(one.feed("ok\n123456789\n").size() <= 1);
+  EXPECT_TRUE(one.overflowed()) << "a complete line in one chunk counts too";
+}
+
 TEST(KubeSyncTest, ListThenWatchAppliesEvents) {
   Fixture f;
   f.start();
   EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-1"});
   EXPECT_EQ(live(f.pg, "pods"), std::set<std::string>{"default/pod-1"});
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true");
-  EXPECT_EQ(f.api.last_watch("pods"), "/api/v1/pods?watch=true&resourceVersion=10&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true&timeoutSeconds=50");
+  EXPECT_EQ(f.api.last_watch("pods"), "/api/v1/pods?watch=true&resourceVersion=10&allowWatchBookmarks=true&timeoutSeconds=50");
 
   const std::uint64_t v0 = f.pg.version();
   // Review Focus 1: one event over three chunks, then several events in one chunk.
@@ -179,16 +194,18 @@ TEST(KubeSyncTest, GoneTriggersRelist) {
   f.api.push_event("nodes", "ERROR", {{"kind", "Status"}, {"status", "Failure"}, {"reason", "Expired"}, {"code", 410}});
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
   EXPECT_EQ(f.api.lists("nodes"), 2u);
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true&timeoutSeconds=50");
   EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-2"});
 
   // HTTP 410 on the watch request: relist too.
   f.api.set_list("nodes", {node_json("n3", "node-3", "30")}, "30");
+  // The log shows the watch before its stream opens; dropping earlier would miss it.
+  ASSERT_TRUE(eventually([&] { return f.api.streams("nodes") == 2; }));
   f.api.gone_next_watch("nodes");
   f.api.drop_watch("nodes");
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 4; }));
   EXPECT_EQ(f.api.lists("nodes"), 3u);
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=30&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=30&allowWatchBookmarks=true&timeoutSeconds=50");
   EXPECT_EQ(live(f.pg, "nodes"), std::set<std::string>{"node-3"});
   EXPECT_EQ(f.api.lists("pods"), 1u) << "the other kind does not relist";
   EXPECT_EQ(live(f.pg, "pods"), std::set<std::string>{"default/pod-1"});
@@ -202,7 +219,7 @@ TEST(KubeSyncTest, DroppedConnectionReconnectsFromLastVersion) {
   ASSERT_TRUE(eventually([&] { return f.sync->status().node_rv == "15"; }));
   f.api.drop_watch("nodes");
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=15&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=15&allowWatchBookmarks=true&timeoutSeconds=50");
   EXPECT_EQ(f.api.lists("nodes"), 1u) << "no relist after a dropped connection";
   EXPECT_EQ(f.sync->status().reconnects, 1u);
   EXPECT_EQ(live(f.pg, "nodes"), (std::set<std::string>{"node-1", "node-2"}));
@@ -256,8 +273,10 @@ TEST(KubeSyncTest, RejectsAnythingButPlainHttpHostPort) {
   Playground pg(no_nodes(), StrategyConfig{});
   EXPECT_NO_THROW((KubeSync{pg, "http://127.0.0.1:8001"}));
   EXPECT_NO_THROW((KubeSync{pg, "http://localhost:8001/"}));
+  EXPECT_NO_THROW((KubeSync{pg, "http://[::1]:8001"}));  // kubectl proxy --address ::1
   for (const char* bad : {"https://127.0.0.1:8001", "127.0.0.1:8001", "http://127.0.0.1:8001/api", "http://127.0.0.1",
-                          "http://:8001", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:80x"}) {
+                          "http://:8001", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:80x",
+                          "http://[]:8001", "http://[::1:8001", "http://[::1]x:8001", "http://[a/b]:8001"}) {
     EXPECT_THROW((KubeSync{pg, bad}), InputError) << bad;
   }
 }
@@ -276,7 +295,7 @@ TEST(KubeSyncTest, PaginatedListAppliesOnceAfterLastPage) {
   EXPECT_EQ(api.count("/api/v1/pods?limit=500"), 1u);
   EXPECT_EQ(pg.version(), v0 + 1) << "one node replace, after the last page; the empty pod list changes nothing";
   EXPECT_EQ(live(pg, "nodes").size(), 1100u);
-  EXPECT_EQ(api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=7&allowWatchBookmarks=true");
+  EXPECT_EQ(api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=7&allowWatchBookmarks=true&timeoutSeconds=50");
   const SyncStatus s = sync.status();
   EXPECT_EQ(s.nodes, 1100u);
   EXPECT_EQ(s.node_rv, "7");
@@ -320,7 +339,7 @@ TEST(KubeSyncTest, FailedRelistKeepsLiveObjects) {
 
   f.api.fail_list_page("nodes", 1, 0, 0);  // heal
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=20&allowWatchBookmarks=true&timeoutSeconds=50");
   const std::set<std::string> nodes = live(f.pg, "nodes");
   EXPECT_EQ(nodes.size(), 600u);
   EXPECT_EQ(nodes.count("b-0"), 1u);
@@ -351,7 +370,7 @@ TEST(KubeSyncTest, WatchTimeoutIsNotAnError) {
   f.start();
   f.api.end_watch("nodes");
   ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }));
-  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true");
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true&timeoutSeconds=50");
   const SyncStatus s = f.sync->status();
   EXPECT_EQ(s.last_error, "");
   EXPECT_EQ(s.reconnects, 0u);
@@ -391,4 +410,45 @@ TEST(KubeSyncTest, RelistSkipsAnObjectThePlaygroundRefuses) {
   EXPECT_EQ(s.reconnects, 0u);
   ASSERT_EQ(s.ignored.size(), 1u);
   EXPECT_NE(s.ignored[0].find("default/huge"), std::string::npos) << s.ignored[0];
+}
+
+// QA: a server answering every watch with an empty 200 made sync re-watch ~1000 times a second.
+TEST(KubeSyncTest, WatchEndingAtOnceBacksOff) {
+  FakeKubeApi api;
+  api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
+  api.set_list("pods", {}, "10");
+  api.end_watches_at_once("nodes");
+  Playground pg{no_nodes(), StrategyConfig{}};
+  KubeSync sync(pg, api.url(), 100ms);
+  sync.start();
+  ASSERT_TRUE(eventually([&] { return api.watches("nodes") >= 2; }));
+  std::this_thread::sleep_for(500ms);  // the measurement window: 100 + 200 ms of backoff fit
+  EXPECT_LE(api.watches("nodes"), 5u);
+  EXPECT_EQ(api.lists("nodes"), 1u);
+}
+
+// QA: a watch line with no newline grew memory to 1.77 GB. It must end the stream with an error
+// and watch again from the last version.
+TEST(KubeSyncTest, OverlongWatchLineIsAnError) {
+  Fixture f;
+  f.start();
+  const std::string chunk(1 << 20, 'x');
+  for (int i = 0; i < 17; ++i) f.api.push("nodes", chunk);  // 17 MiB, no newline
+  ASSERT_TRUE(eventually([&] { return f.api.watches("nodes") == 2; }, 10s));
+  EXPECT_NE(f.sync->status().last_error.find("longer than"), std::string::npos) << f.sync->status().last_error;
+  EXPECT_EQ(f.api.last_watch("nodes"), "/api/v1/nodes?watch=true&resourceVersion=10&allowWatchBookmarks=true&timeoutSeconds=50");
+  EXPECT_EQ(f.api.lists("nodes"), 1u);
+}
+
+// QA: a frozen kubectl proxy kept the sync "watching" with no error for 70 s and more.
+TEST(KubeSyncTest, SilentWatchTimesOut) {
+  FakeKubeApi api;
+  api.set_list("nodes", {node_json("n1", "node-1", "10")}, "10");
+  api.set_list("pods", {}, "10");
+  Playground pg{no_nodes(), StrategyConfig{}};
+  KubeSync sync(pg, api.url(), 5ms, 300ms);
+  sync.start();
+  ASSERT_TRUE(eventually([&] { return api.watches("nodes") >= 2; }));
+  EXPECT_GE(sync.status().reconnects, 1u);
+  EXPECT_EQ(api.lists("nodes"), 1u) << "watches again from the last version";
 }

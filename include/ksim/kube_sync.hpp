@@ -32,12 +32,19 @@ struct SyncStatus {
   std::string last_error;             // why each kind's last list or watch failed; "" once it succeeds again
 };
 
-// Splits a byte stream into complete lines; keeps the partial tail.
+// Splits a byte stream into complete lines; keeps the partial tail. A line longer than
+// max_line sets overflowed() and stops the buffer, so a stream without newlines cannot
+// exhaust memory.
 class LineBuffer {
  public:
+  static constexpr std::size_t kMaxLine = std::size_t{16} << 20;  // far above any watch event
+  explicit LineBuffer(std::size_t max_line = kMaxLine) : max_line_(max_line) {}
   std::vector<std::string> feed(std::string_view bytes);
+  bool overflowed() const { return overflowed_; }
 
  private:
+  std::size_t max_line_;
+  bool overflowed_ = false;
   std::string tail_;
 };
 
@@ -47,7 +54,10 @@ class LineBuffer {
 class KubeSync {
  public:
   // proxy_url is "http://host:port" (a trailing '/' is allowed); anything else throws InputError.
-  KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff = std::chrono::seconds(1));
+  // A request that receives nothing for idle_timeout fails (a frozen proxy); watches ask the
+  // server to end them after 50 s, so a quiet but healthy watch ends cleanly before that.
+  KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff = std::chrono::seconds(1),
+           std::chrono::milliseconds idle_timeout = std::chrono::seconds(60));
   ~KubeSync();  // stops and joins
   KubeSync(const KubeSync&) = delete;
   KubeSync& operator=(const KubeSync&) = delete;

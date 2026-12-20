@@ -575,3 +575,118 @@ TEST(ServerTest, BadOptionsThrow) {
   o.web_dir = kSrc / "no-such-web-dir";
   EXPECT_THROW(Server{o}, ksim::InputError);
 }
+
+// QA: a node named "a/b" could be created but never deleted or priced (the route did not match).
+TEST(ServerTest, NodeNameWithSlashCanBeDeletedAndPriced) {
+  Running s;
+  s.post("/api/nodes", {{"name", "a/b"}, {"cpu_m", 1}, {"mem_mib", 1}});
+  s.post("/api/nodes", {{"name", "x/price"}, {"cpu_m", 1}, {"mem_mib", 1}});
+  s.put("/api/nodes/a%2Fb/price", R"({"hourly_cost_cents":5})");
+  EXPECT_EQ((*find_named(s.get("/api/state")["nodes"], "a/b"))["hourly_cost_cents"], 5);
+  s.del("/api/nodes/a%2Fb");
+  s.del("/api/nodes/x%2Fprice");
+  const json nodes = s.get("/api/state")["nodes"];
+  EXPECT_EQ(find_named(nodes, "a/b"), nullptr);
+  EXPECT_EQ(find_named(nodes, "x/price"), nullptr);
+}
+
+TEST(ServerTest, WrongMethodIs405) {
+  Running s;
+  auto r = s.cli.Get("/api/nodes");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->status, 405);
+  EXPECT_EQ(r->get_header_value("Allow"), "POST");
+  s.post("/api/state", json::object(), 405);
+  s.get("/api/reset", 405);
+  s.put("/api/snapshot", "{}", 405);
+  s.get("/api/no-such-route", 404);
+  s.get("/api/pods/1", 405);  // DELETE only
+}
+
+TEST(ServerTest, LongUrlIs414) {
+  Running s;
+  s.get("/api/jobs/" + std::string(20000, 'a'), 414);
+}
+
+// QA: ~300 connections that stall mid-request held every worker for the read timeout, so the
+// API answered nothing for tens of seconds.
+TEST(ServerTest, StalledConnectionsDoNotStarveRequests) {
+  Running s;
+  const int port = s.server.bound_port();
+  std::vector<socket_t> socks;
+  for (int i = 0; i < 300; ++i) {
+    const socket_t sock = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof addr), 0);
+    const std::string partial = "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                                "\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{";
+    if (i % 2 == 0) ::send(sock, partial.data(), static_cast<int>(partial.size()), 0);
+    socks.push_back(sock);
+  }
+  std::this_thread::sleep_for(200ms);  // let the server accept them all
+  httplib::Client cli("127.0.0.1", port);
+  cli.set_read_timeout(3s);
+  const auto start = std::chrono::steady_clock::now();
+  const auto r = cli.Get("/api/state");
+  const auto took = std::chrono::steady_clock::now() - start;
+  for (socket_t sock : socks) httplib::detail::close_socket(sock);
+  ASSERT_TRUE(r) << httplib::to_string(r.error());
+  EXPECT_EQ(r->status, 200);
+  EXPECT_LT(took, 2s);
+}
+
+// QA: a second `ksim serve` on the same port bound too (SO_REUSEPORT) and requests alternated.
+TEST(ServerTest, SecondServerOnTheSamePortFails) {
+  Running s;
+  ServeOptions o = options();
+  o.port = s.server.bound_port();
+  try {
+    Server second{o};
+    ADD_FAILURE() << "a second server bound the same port";
+  } catch (const ksim::InputError& e) {
+    EXPECT_NE(std::string(e.what()).find("cannot listen"), std::string::npos) << e.what();
+  }
+}
+
+// QA: malformed kubectl documents were accepted as empty or zero objects, or failed with raw
+// JSON-library text.
+TEST(ServerTest, KubectlImportRejectsMalformedShapes) {
+  Running s;
+  const json node = kube_node("n1", "n1");
+  const json pod = kube_pod("p1", "p1", "n1");
+  auto with = [](json o, const json::json_pointer& at, const json& v) {
+    o[at] = v;
+    return o;
+  };
+  const std::vector<json> bad = {
+      json::array({nullptr}),
+      json::array({5}),
+      json::array({{{"kind", "Service"}, {"metadata", {{"name", "svc"}}}}}),
+      json::array({with(node, "/spec/taints"_json_pointer, "x")}),
+      json::array({with(node, "/spec/taints"_json_pointer, json::array({nullptr}))}),
+      json::array({with(node, "/status/allocatable"_json_pointer, "x")}),
+      json::array({with(pod, "/spec/containers"_json_pointer, "x")}),
+      json::array({with(pod, "/spec/tolerations"_json_pointer, {{"key", "a"}})}),
+      json::array({with(pod, "/spec/containers/0/resources/requests"_json_pointer, "x")}),
+      json::array({with(node, "/metadata/name"_json_pointer, nullptr)}),
+      json::array({with(node, "/metadata/labels"_json_pointer, {{"a", 1}})}),
+  };
+  for (const json& items : bad) {
+    const json err = s.post("/api/import/kubectl", {{"kind", "List"}, {"items", items}}, 400);
+    EXPECT_EQ(err.value("error", "").find("json.exception"), std::string::npos) << err;
+  }
+  EXPECT_TRUE(s.get("/api/state")["pods"].empty()) << "nothing imported";
+}
+
+TEST(ServerTest, StrategyRejectsUnknownKeys) {
+  Running s;
+  s.put("/api/strategy", R"({"bogus":1})", 400);
+  s.put("/api/strategy", R"({"placment":"best-fit"})", 400);
+  s.put("/api/strategy", R"({"score_weights":{"zz":1}})", 400);
+  s.put("/api/strategy", R"({"dp":{"units":1}})", 400);
+  s.put("/api/strategy", R"({"backoff":{"min_ms":1}})", 400);
+  EXPECT_EQ(s.get("/api/state")["strategy"]["name"], "kube-default") << "unchanged";
+}

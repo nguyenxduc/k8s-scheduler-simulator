@@ -113,19 +113,42 @@ Resources parse_resources(const json& r, bool round_up) {
   return out;
 }
 
+// Field accessors: absent or null is empty; any other wrong type is an InputError, so a
+// malformed object is refused rather than read as zero or empty.
 Labels string_map(const json& j) {
   Labels out;
-  if (!j.is_object()) return out;
-  for (const auto& [k, v] : j.items()) out[k] = v.get<std::string>();
+  for (const auto& [k, v] : j.items()) {
+    if (!v.is_string()) throw InputError("label '" + k + "' must have a string value");
+    out[k] = v.get<std::string>();
+  }
   return out;
 }
 
-std::string str(const json& o, const char* k) { return o.contains(k) ? o.at(k).get<std::string>() : std::string(); }
+std::string str(const json& o, const char* k) {
+  const auto it = o.find(k);
+  if (it == o.end() || it->is_null()) return "";
+  if (!it->is_string()) throw InputError(std::string("field '") + k + "' must be a string");
+  return it->get<std::string>();
+}
 
 const json& sub(const json& o, const char* k) {
   static const json empty = json::object();
   const auto it = o.find(k);
-  return it == o.end() || it->is_null() ? empty : *it;
+  if (it == o.end() || it->is_null()) return empty;
+  if (!it->is_object()) throw InputError(std::string("field '") + k + "' must be an object");
+  return *it;
+}
+
+// An array of objects.
+const json& objects(const json& o, const char* k) {
+  static const json empty = json::array();
+  const auto it = o.find(k);
+  if (it == o.end() || it->is_null()) return empty;
+  if (!it->is_array()) throw InputError(std::string("field '") + k + "' must be an array");
+  for (const json& e : *it) {
+    if (!e.is_object()) throw InputError(std::string("field '") + k + "' must hold objects");
+  }
+  return *it;
 }
 
 // kube-scheduler filters on NoSchedule and NoExecute taints, and a toleration with an effect
@@ -148,7 +171,7 @@ void map_affinity(const json& aff, KubePod& out) {
   const auto& anti = sub(aff, "podAntiAffinity");
   if (anti.contains(kPreferred)) out.ignored.push_back("preferredDuringScheduling podAntiAffinity");
   if (!anti.contains(kRequired)) return;
-  const auto& terms = anti.at(kRequired);
+  const auto& terms = objects(anti, kRequired);
   const std::string desc = "podAntiAffinity: " + std::to_string(terms.size()) + (terms.size() == 1 ? " term" : " terms");
   if (terms.size() != 1) {
     if (!terms.empty()) out.ignored.push_back(desc);
@@ -174,7 +197,8 @@ auto wrap(F&& f) {
   try {
     return f();
   } catch (const json::exception& e) {
-    throw InputError(std::string("malformed Kubernetes object: ") + e.what());
+    const std::string what = e.what();  // drop the library's "[json.exception.type_error.302] " prefix
+    throw InputError("malformed Kubernetes object: " + what.substr(what.find("] ") == std::string::npos ? 0 : what.find("] ") + 2));
   }
 }
 
@@ -197,7 +221,7 @@ KubeNode map_node(const json& obj) {
     n.spec.allocatable = parse_resources(sub(sub(obj, "status"), "allocatable"), false);
     const auto& spec = sub(obj, "spec");
     n.spec.schedulable = !spec.value("unschedulable", false);
-    for (const auto& t : sub(spec, "taints")) {
+    for (const auto& t : objects(spec, "taints")) {
       const std::string effect = str(t, "effect");
       if (effect == "NoSchedule") n.spec.taints.push_back({str(t, "key"), str(t, "value")});
       if (effect == "NoExecute") n.spec.taints.push_back({str(t, "key") + kNoExecute, str(t, "value")});
@@ -232,8 +256,8 @@ KubePod map_pod(const json& obj) {
     // As Kubernetes: native sidecars (init containers with restartPolicy Always) keep running, so
     // they add to the containers' sum and to every init container that starts after them.
     Resources sum, init_max, sidecars;
-    for (const auto& c : sub(spec, "containers")) sum += parse_resources(sub(sub(c, "resources"), "requests"), true);
-    for (const auto& c : sub(spec, "initContainers")) {
+    for (const auto& c : objects(spec, "containers")) sum += parse_resources(sub(sub(c, "resources"), "requests"), true);
+    for (const auto& c : objects(spec, "initContainers")) {
       Resources r = parse_resources(sub(sub(c, "resources"), "requests"), true);
       if (str(c, "restartPolicy") == "Always") {
         sum += r;
@@ -246,7 +270,7 @@ KubePod map_pod(const json& obj) {
     }
     p.pod.requests = {std::max(sum.cpu_m, init_max.cpu_m), std::max(sum.mem_mib, init_max.mem_mib)};
 
-    for (const auto& t : sub(spec, "tolerations")) {
+    for (const auto& t : objects(spec, "tolerations")) {
       const std::string key = str(t, "key"), effect = str(t, "effect");
       const bool exists = str(t, "operator") == "Exists";
       const bool no_schedule = effect.empty() || effect == "NoSchedule", no_execute = effect.empty() || effect == "NoExecute";
@@ -271,9 +295,10 @@ KubeList map_list(const json& doc) {
   return wrap([&] {
     KubeList out;
     for (const auto& item : doc.at("items")) {
-      const std::string kind = item.is_object() ? item.value("kind", "") : "";
+      const std::string kind = item.is_object() ? str(item, "kind") : "";
       if (kind == "Node") out.nodes.push_back(map_node(item));
       else if (kind == "Pod") out.pods.push_back(map_pod(item));
+      else throw InputError("items must be Node or Pod objects (from kubectl get nodes,pods -o json), got " + (item.is_object() ? "kind '" + kind + "'" : std::string(item.type_name())));
     }
     return out;
   });

@@ -38,16 +38,25 @@ std::string clip(std::string_view s) { return std::string(s.substr(0, 80)) + (s.
 
 std::vector<std::string> LineBuffer::feed(std::string_view bytes) {
   std::vector<std::string> lines;
-  for (std::size_t nl; (nl = bytes.find('\n')) != std::string_view::npos; bytes.remove_prefix(nl + 1)) {
-    tail_.append(bytes.substr(0, nl));
+  while (!overflowed_) {
+    const std::size_t nl = bytes.find('\n');
+    const std::size_t len = nl == std::string_view::npos ? bytes.size() : nl;
+    if (tail_.size() + len > max_line_) {
+      overflowed_ = true;
+      tail_ = std::string();  // frees it
+      break;
+    }
+    tail_.append(bytes.substr(0, len));
+    if (nl == std::string_view::npos) break;
     lines.push_back(std::move(tail_));
     tail_.clear();
+    bytes.remove_prefix(nl + 1);
   }
-  tail_.append(bytes);
   return lines;
 }
 
-KubeSync::KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff)
+KubeSync::KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff,
+                   std::chrono::milliseconds idle_timeout)
     : pg_(pg), initial_backoff_(initial_backoff), backoff_{initial_backoff, initial_backoff} {
   // Plain HTTP to `kubectl proxy` only: it does TLS and authentication, ksim holds no credentials.
   std::string_view u = proxy_url;
@@ -59,14 +68,21 @@ KubeSync::KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseco
   if (u.ends_with('/')) u.remove_suffix(1);
   const std::size_t colon = u.rfind(':');
   if (colon == std::string_view::npos || colon == 0) bad();
-  const std::string_view host = u.substr(0, colon), port = u.substr(colon + 1);
-  if (host.find_first_of("/@?#:[] \t") != std::string_view::npos) bad();
+  std::string_view host = u.substr(0, colon);
+  const std::string_view port = u.substr(colon + 1);
+  if (host.size() > 2 && host.front() == '[' && host.back() == ']') {  // IPv6, e.g. [::1]
+    host = host.substr(1, host.size() - 2);
+    if (host.find_first_not_of("0123456789abcdefABCDEF:.") != std::string_view::npos) bad();
+  } else if (host.find_first_of("/@?#:[] \t") != std::string_view::npos) {
+    bad();
+  }
   const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), port_);
   if (port.empty() || ec != std::errc() || end != port.data() + port.size() || port_ < 1 || port_ > 65535) bad();
   host_ = host;
   for (auto& c : clients_) {
     c = std::make_unique<httplib::Client>(host_, port_);
     c->set_connection_timeout(5);
+    c->set_read_timeout(idle_timeout);
   }
 }
 
@@ -140,9 +156,16 @@ void KubeSync::run(Kind k) {
       }
       if (!failed) {
         set_state(k, "watching");
+        const auto began = std::chrono::steady_clock::now();
         const WatchEnd end = watch(k, rv);
         need_list = end == WatchEnd::Gone;  // 410: relist at once, no backoff
         failed = end == WatchEnd::Dropped;  // Closed (a server-side timeout): watch again at once
+        // ...unless it closed at once: then something answers every watch with an empty body,
+        // so pause as for a failure (no error: the stream did end cleanly).
+        if (end == WatchEnd::Closed && std::chrono::steady_clock::now() - began < std::chrono::seconds(1)) {
+          sleep_backoff(backoff_[k]);
+          backoff_[k] = std::min(backoff_[k] * 2, kMaxBackoff);
+        }
       }
     } catch (const std::exception& e) {
       set_error(k, std::string(kind_name(k)) + " sync error: " + e.what());
@@ -239,7 +262,7 @@ bool KubeSync::list(Kind k, std::string& rv) {
 
 KubeSync::WatchEnd KubeSync::watch(Kind k, std::string& rv) {
   const std::string target = std::string(path_of(k)) + "?watch=true&resourceVersion=" + httplib::encode_uri_component(rv) +
-                             "&allowWatchBookmarks=true";
+                             "&allowWatchBookmarks=true&timeoutSeconds=50";
   LineBuffer buf;
   WatchEnd end = WatchEnd::Dropped;
   int status = 0;
@@ -258,13 +281,16 @@ KubeSync::WatchEnd KubeSync::watch(Kind k, std::string& rv) {
             return false;
           }
         }
-        return !stopping_;
+        return !stopping_ && !buf.overflowed();
       });
   if (stopping_ || end == WatchEnd::Gone || error_event) return end;
-  // A clean end of a 200 stream is the server's watch timeout, not a failure.
-  // shortcut: a server that ends every watch at once is re-watched without pause; add a delay if one shows up.
-  if (res && status == 200) return WatchEnd::Closed;
   const std::string kind = kind_name(k);
+  if (buf.overflowed()) {
+    set_error(k, kind + " watch: a line longer than " + std::to_string(LineBuffer::kMaxLine >> 20) + " MiB");
+    return WatchEnd::Dropped;
+  }
+  // A clean end of a 200 stream is the server's watch timeout, not a failure.
+  if (res && status == 200) return WatchEnd::Closed;
   if (status != 0 && status != 200) set_error(k, kind + " watch: HTTP " + std::to_string(status));
   else set_error(k, kind + " watch: " + httplib::to_string(res.error()));
   return end;
