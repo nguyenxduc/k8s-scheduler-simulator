@@ -10,6 +10,8 @@ namespace ksim {
 // Share of `reference` that `item` needs in its larger dimension, in permille. Lets CPU and
 // memory be compared on one scale when sorting "largest first".
 std::int64_t dominant_share_permille(Resources item, Resources reference);
+// part / whole in permille; 0 when whole is 0 (a node with none of a resource).
+std::int64_t permille(std::int64_t part, std::int64_t whole);
 
 // First-fit decreasing: sort by dominant share (largest first), put each item in the first
 // bin it fits. O(n * bins). The classic packing heuristic; not always optimal.

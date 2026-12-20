@@ -15,75 +15,86 @@ using json = nlohmann::json;
   throw InputError("invalid quantity '" + std::string(q) + "': " + why);
 }
 
-std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view q) {
-  if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) bad(q, "too large");
-  return a * b;
-}
-
-std::uint64_t pow10(int n) {
-  std::uint64_t r = 1;
-  for (int i = 0; i < n; ++i) r *= 10;
-  return r;
-}
-
-// Exact: value = N * 10^e * 2^s, in integer arithmetic. Divisions come last; chained floor (or
-// ceil) divisions equal one division by the product, so rounding stays exact.
+// Exact: value = D * 10^e * 2^s for a decimal digit string D of any length (Kubernetes keeps
+// arbitrary precision). Multiplications first, divisions last, on the digit string, so the
+// rounding sees every digit.
 std::int64_t scale(std::string_view q, bool mem, bool round_up) {
   std::size_t i = 0;
-  std::uint64_t n = 0;
-  int digits = 0, e = 0, s = 0;
+  if (i < q.size() && q[i] == '+') ++i;  // a '-' is not a number: requests cannot be negative
+  std::string d;
+  std::int64_t e = 0;
+  int s = 0;
   bool any = false, frac = false;
   for (; i < q.size(); ++i) {
     const char c = q[i];
     if (c == '.' && !frac) { frac = true; continue; }
     if (c < '0' || c > '9') break;
     any = true;
-    if (n != 0 || c != '0') {
-      if (++digits > 18) bad(q, "too many digits");
-      n = n * 10 + static_cast<std::uint64_t>(c - '0');
-    }
+    d.push_back(c);
     if (frac) --e;
   }
   if (!any) bad(q, "not a number");
   const std::string_view suf = q.substr(i);
-  if (!suf.empty() && (suf[0] == 'e' || suf[0] == 'E') && suf.size() > 1) {
+  static constexpr std::pair<std::string_view, std::pair<int, int>> kSuffix[] = {
+      {"n", {-9, 0}}, {"u", {-6, 0}}, {"m", {-3, 0}}, {"k", {3, 0}},   {"M", {6, 0}},   {"G", {9, 0}},
+      {"T", {12, 0}}, {"P", {15, 0}}, {"E", {18, 0}}, {"Ki", {0, 10}}, {"Mi", {0, 20}}, {"Gi", {0, 30}},
+      {"Ti", {0, 40}}, {"Pi", {0, 50}}, {"Ei", {0, 60}}};
+  const auto known = std::find_if(std::begin(kSuffix), std::end(kSuffix), [&](const auto& m) { return m.first == suf; });
+  if (known != std::end(kSuffix)) {
+    e += known->second.first;
+    s = known->second.second;
+  } else if (suf.size() > 1 && (suf[0] == 'e' || suf[0] == 'E')) {
     std::size_t j = 1;
     const bool neg = suf[j] == '-';
     if (neg || suf[j] == '+') ++j;
-    if (j == suf.size() || suf.size() - j > 4) bad(q, "bad exponent");
-    int x = 0;
+    if (j == suf.size()) bad(q, "bad exponent");
+    std::int64_t x = 0;
     for (; j < suf.size(); ++j) {
       if (suf[j] < '0' || suf[j] > '9') bad(q, "bad exponent");
-      x = x * 10 + (suf[j] - '0');
+      x = std::min<std::int64_t>(x * 10 + (suf[j] - '0'), 1'000'000'000);  // saturates; out of range anyway
     }
     e += neg ? -x : x;
   } else if (!suf.empty()) {
-    static constexpr std::pair<std::string_view, std::pair<int, int>> kMem[] = {
-        {"Ki", {0, 10}}, {"Mi", {0, 20}}, {"Gi", {0, 30}}, {"Ti", {0, 40}}, {"Pi", {0, 50}},
-        {"k", {3, 0}},   {"M", {6, 0}},   {"G", {9, 0}},   {"T", {12, 0}},  {"P", {15, 0}}};
-    if (!mem && suf == "m") {
-      e -= 3;
-    } else if (mem) {
-      const auto it = std::find_if(std::begin(kMem), std::end(kMem), [&](const auto& m) { return m.first == suf; });
-      if (it == std::end(kMem)) bad(q, "unknown suffix");
-      e += it->second.first;
-      s = it->second.second;
-    } else {
-      bad(q, "unknown suffix");
-    }
+    bad(q, "unknown suffix");
   }
   if (!mem) e += 3;  // cores -> millicores
   if (mem) s -= 20;  // bytes -> MiB
-  if (n == 0) return 0;
-  while (e > 0) { n = checked_mul(n, 10, q); --e; }
-  if (s > 0) n = checked_mul(n, std::uint64_t{1} << s, q);
-  const auto div = [&](std::uint64_t d) { n = n / d + (round_up && n % d != 0 ? 1 : 0); };
-  while (e < 0) {
-    const int step = std::min(-e, 18);
-    div(pow10(step));
-    e += step;
+
+  d.erase(0, d.find_first_not_of('0'));
+  if (d.empty()) return 0;
+  // The result is at most 2^32 and the divisions below shrink by at most 2^20 more than
+  // the digits drop, so a longer integer part is out of range.
+  if (static_cast<std::int64_t>(d.size()) + e > 40) bad(q, "too large");
+  if (e > 0) d.append(static_cast<std::size_t>(e), '0');
+  if (s > 0) {  // times 2^s (s <= 40): digit * 2^s + carry fits in 64 bits
+    std::uint64_t carry = 0;
+    for (auto it = d.rbegin(); it != d.rend(); ++it) {
+      const std::uint64_t v = static_cast<std::uint64_t>(*it - '0') * (std::uint64_t{1} << s) + carry;
+      *it = static_cast<char>('0' + v % 10);
+      carry = v / 10;
+    }
+    for (; carry != 0; carry /= 10) d.insert(d.begin(), static_cast<char>('0' + carry % 10));
   }
-  if (s < 0) div(std::uint64_t{1} << -s);
+  bool inexact = false;
+  if (e < 0) {  // divide by 10^-e: drop digits
+    const std::size_t drop = std::min(d.size(), static_cast<std::size_t>(-e));
+    inexact = d.find_first_not_of('0', d.size() - drop) != std::string::npos;
+    d.resize(d.size() - drop);
+  }
+  if (s < 0) {  // divide by 2^-s (s >= -20): long division
+    std::uint64_t rem = 0;
+    for (char& c : d) {
+      rem = rem * 10 + static_cast<std::uint64_t>(c - '0');
+      c = static_cast<char>('0' + (rem >> -s));
+      rem &= (std::uint64_t{1} << -s) - 1;
+    }
+    inexact = inexact || rem != 0;
+  }
+  d.erase(0, d.find_first_not_of('0'));
+  if (d.size() > 18) bad(q, "too large");
+  std::uint64_t n = 0;
+  for (char c : d) n = n * 10 + static_cast<std::uint64_t>(c - '0');
+  if (round_up && inexact) ++n;
   if (n > static_cast<std::uint64_t>(kMaxResource)) bad(q, "too large");
   return static_cast<std::int64_t>(n);
 }

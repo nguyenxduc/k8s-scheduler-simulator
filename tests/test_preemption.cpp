@@ -97,7 +97,7 @@ TEST_F(PreemptionTest, DpMatchesBruteForceRandom) {
     for (int i = 0; i < pods; ++i) {
       const Resources req{pick(1, 15) * 100, pick(1, 8) * 256};
       if (!fits_in(req, state->free(0))) continue;
-      run(req.cpu_m, static_cast<std::int32_t>(pick(0, 9)), req.mem_mib);
+      run(req.cpu_m, static_cast<std::int32_t>(pick(-5, 9)), req.mem_mib);  // negatives are valid in Kubernetes
     }
     const Pod p = preemptor(pick(1, 40) * 100, static_cast<std::int32_t>(pick(0, 10)), pick(1, 32) * 256);
     const auto expected = brute::brute_force_min_victim_cost(*state, p, 0);
@@ -164,4 +164,48 @@ TEST_F(PreemptionTest, NonEvictablePodsAreNeverVictims) {
   const Pod high = preemptor(1000, 10);
   EXPECT_EQ(victims_greedy(fixed, high, 0), std::nullopt);
   EXPECT_EQ(victims_dp(fixed, high, 0, dp).victims, std::nullopt);
+}
+
+// Kubernetes allows negative priorities (e.g. overprovisioning pods at -10). Their cost used
+// to go negative: DP treated unreachable cells as reachable and threw, and both strategies
+// preferred evicting more pods.
+TEST_F(PreemptionTest, NegativePriorityDpDoesNotThrow) {
+  NodeSpec big;
+  big.name = "big";
+  big.allocatable = {1000, 100000};
+  const NodeId n = state->add_node(big, 0);
+  Pod low;
+  low.requests = {100, 10};
+  low.priority = -5;
+  state->bind(state->add_pod(low), n, 0);
+  const DpVictims d = victims_dp(*state, preemptor(950, 10, 100001), n, dp);  // cannot fit at all
+  EXPECT_FALSE(d.victims.has_value());
+  EXPECT_FALSE(d.too_large);
+}
+
+TEST_F(PreemptionTest, NegativePriorityPrefersFewerVictims) {
+  NodeSpec spec;
+  spec.allocatable = {1000, 1000};
+  spec.name = "a";
+  const NodeId a = state->add_node(spec, 0);
+  spec.name = "b";
+  const NodeId b = state->add_node(spec, 0);
+  auto put = [&](NodeId node, std::int64_t r) {
+    Pod p;
+    p.requests = {r, r};
+    p.priority = -10;
+    state->bind(state->add_pod(p), node, 0);
+  };
+  put(a, 1000);
+  put(b, 334);
+  put(b, 333);
+  put(b, 333);
+  const std::vector<NodeId> candidates{a, b};
+  for (const char* strategy : {"greedy", "dp-knapsack"}) {
+    bool fallback = false;
+    const auto plan = plan_preemption(*state, preemptor(1000, 0, 1000), strategy, dp, candidates, fallback);
+    ASSERT_TRUE(plan.has_value()) << strategy;
+    EXPECT_EQ(plan->node, a) << strategy;
+    EXPECT_EQ(plan->victims.size(), 1u) << strategy;
+  }
 }

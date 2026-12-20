@@ -155,3 +155,35 @@ TEST_F(SchedulerTest, ObserverSeesEachDecision) {
   s.schedule_one(pod({99999, 1}), 0);
   EXPECT_EQ(calls, 2);
 }
+
+// QA perf cliff: thousands of identical pods stuck on anti-affinity were each re-filtered
+// against every node on every retry. A failed decision changes nothing, so a pod identical to
+// one that already failed in the batch (with no bind since) fails the same way without a scan.
+TEST_F(SchedulerTest, BatchSkipsPodsIdenticalToAFailure) {
+  init(2);
+  Scheduler& s = scheduler();
+  int decisions = 0;
+  s.set_decision_observer([&](std::chrono::nanoseconds) { ++decisions; });
+  auto spread = [&](std::int32_t priority = 0, Labels selector = {}) {
+    Pod p;
+    p.requests = {100, 64};
+    p.priority = priority;
+    p.duration_ms = 1;
+    p.labels = {{"app", "a"}};
+    p.node_selector = std::move(selector);
+    p.anti_affinity = AntiAffinity{"hostname", {"app", "a"}};
+    return state->add_pod(p);
+  };
+  std::vector<PodId> batch;
+  for (int i = 0; i < 50; ++i) batch.push_back(spread());
+  const PodId different = spread(0, {{"disk", "ssd"}});  // differs: must be decided on its own
+  batch.push_back(different);
+  const auto r = s.schedule_batch(batch, 0);
+  EXPECT_EQ(r[0].node, NodeId{0});
+  EXPECT_EQ(r[1].node, NodeId{1});
+  for (std::size_t i = 2; i < r.size(); ++i) {
+    EXPECT_FALSE(r[i].node.has_value()) << i;
+    EXPECT_TRUE(r[i].preempted.empty()) << i;
+  }
+  EXPECT_EQ(decisions, 4);  // two binds, the first failure, and the pod with a selector
+}

@@ -59,33 +59,49 @@ bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node) 
 
 namespace {
 
+// Percent of each resource used after placing the pod; nullopt for a resource the node has
+// none of. kube-scheduler skips such a resource when scoring rather than dividing by zero.
 struct UsedPercent {
-  std::int64_t cpu;
-  std::int64_t mem;
+  std::optional<std::int64_t> cpu;
+  std::optional<std::int64_t> mem;
 };
 
 UsedPercent used_percent(const ClusterState& state, const Pod& pod, NodeId node) {
   const Node& n = state.node(node);
   const Resources used = n.allocated + pod.requests;
-  return {used.cpu_m * 100 / n.allocatable.cpu_m, used.mem_mib * 100 / n.allocatable.mem_mib};
+  auto pct = [](std::int64_t u, std::int64_t cap) { return cap == 0 ? std::nullopt : std::optional(u * 100 / cap); };
+  return {pct(used.cpu_m, n.allocatable.cpu_m), pct(used.mem_mib, n.allocatable.mem_mib)};
+}
+
+// Mean of f over the scorable resources; 0 when there are none (as kube-scheduler).
+template <class F>
+std::int64_t mean_over(UsedPercent u, F f) {
+  std::int64_t sum = 0;
+  std::int64_t count = 0;
+  for (const auto& p : {u.cpu, u.mem}) {
+    if (p) {
+      sum += f(*p);
+      ++count;
+    }
+  }
+  return count == 0 ? 0 : sum / count;
 }
 
 }  // namespace
 
 std::int64_t score_least_allocated(const ClusterState& state, const Pod& pod, NodeId node) {
-  const auto [pc, pm] = used_percent(state, pod, node);
-  return ((100 - pc) + (100 - pm)) / 2;
+  return mean_over(used_percent(state, pod, node), [](std::int64_t p) { return 100 - p; });
 }
 
 std::int64_t score_most_allocated(const ClusterState& state, const Pod& pod, NodeId node) {
-  const auto [pc, pm] = used_percent(state, pod, node);
-  return (pc + pm) / 2;
+  return mean_over(used_percent(state, pod, node), [](std::int64_t p) { return p; });
 }
 
 std::int64_t score_balanced_allocation(const ClusterState& state, const Pod& pod, NodeId node) {
-  // kube-scheduler: (1 - stddev) * 100; for two resources stddev = |a - b| / 2.
+  // kube-scheduler: (1 - stddev) * 100; for two resources stddev = |a - b| / 2, for one it is 0.
   const auto [pc, pm] = used_percent(state, pod, node);
-  const std::int64_t diff = pc > pm ? pc - pm : pm - pc;
+  if (!pc || !pm) return 100;
+  const std::int64_t diff = *pc > *pm ? *pc - *pm : *pm - *pc;
   return 100 - diff / 2;
 }
 

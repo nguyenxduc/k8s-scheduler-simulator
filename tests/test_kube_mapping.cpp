@@ -34,10 +34,39 @@ TEST(KubeMapping, Quantities) {
   EXPECT_EQ(parse_cpu_millis("1e-30"), 1);  // rounds up
 }
 
+// Everything resource.Quantity accepts: any suffix on any resource, E (exa), any number of
+// digits, and a '+' sign. Values round up to whole millicores / MiB (down for allocatable).
+TEST(KubeMapping, QuantitiesKubernetesAccepts) {
+  EXPECT_EQ(parse_mem_mib("16777216000m", true), 16);  // 16 MiB in millibytes
+  EXPECT_EQ(parse_mem_mib("1500m", true), 1);
+  EXPECT_EQ(parse_mem_mib("1500m", false), 0);
+  EXPECT_EQ(parse_mem_mib("1048576000000u", true), 1);
+  EXPECT_EQ(parse_mem_mib("2097152000000000n", false), 2);
+  EXPECT_EQ(parse_cpu_millis("100n"), 1);
+  EXPECT_EQ(parse_cpu_millis("10u"), 1);
+  EXPECT_EQ(parse_cpu_millis("2000000u"), 2000);
+  EXPECT_EQ(parse_cpu_millis("1k"), 1000000);
+  EXPECT_EQ(parse_cpu_millis("1Ki"), 1024000);
+  EXPECT_EQ(parse_cpu_millis("1E-6"), 1);   // exponent, not exa
+  EXPECT_EQ(parse_mem_mib("0.000001E", true), 953675);  // 1e12 bytes
+  EXPECT_EQ(parse_mem_mib("0.001Ei", true), 1099511628);  // 2^40 / 1000 MiB
+  EXPECT_THROW(parse_cpu_millis("1E"), InputError);    // 1e18 cores: too large, not unknown
+  EXPECT_EQ(parse_cpu_millis("1.0000000000000000000"), 1000);
+  EXPECT_EQ(parse_cpu_millis("100.305009609002541000"), 100306);
+  EXPECT_EQ(parse_cpu_millis("1.00000000000000000000000001"), 1001);
+  EXPECT_EQ(parse_mem_mib("0.0000000000000000000000000001Pi", false), 0);
+  EXPECT_EQ(parse_mem_mib("1.00000000000000000000000001Gi", false), 1024);
+  EXPECT_EQ(parse_mem_mib("1.00000000000000000000000001Gi", true), 1025);
+  EXPECT_EQ(parse_mem_mib("000000000000000000000000001Mi", true), 1);
+  EXPECT_EQ(parse_cpu_millis("0e+10199"), 0);
+  EXPECT_EQ(parse_cpu_millis("1e-10199"), 1);
+  EXPECT_EQ(parse_cpu_millis("+1"), 1000);
+}
+
 TEST(KubeMapping, QuantityErrors) {
   for (const char* q : {"abc", "", "-1", "1x", "1.2.3", "m", "1e", "99999999999999999999", "1e30"})
     EXPECT_THROW(parse_cpu_millis(q), InputError) << q;
-  for (const char* q : {"-1Gi", "", "1m", "Gi", "8Ei", "5000000000Gi", "1e99999"})
+  for (const char* q : {"-1Gi", "", "Gi", "8Ei", "5000000000Gi", "1e99999", "1e+", "1Ki2"})
     EXPECT_THROW(parse_mem_mib(q, true), InputError) << q;
 }
 

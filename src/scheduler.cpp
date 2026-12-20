@@ -20,7 +20,13 @@ namespace {
 std::int64_t best_fit_left(const ClusterState& state, const Pod& pod, NodeId n) {
   const Node& node = state.node(n);
   const Resources after = state.free(n) - pod.requests;
-  return std::max(after.cpu_m * 1000 / node.allocatable.cpu_m, after.mem_mib * 1000 / node.allocatable.mem_mib);
+  return std::max(permille(after.cpu_m, node.allocatable.cpu_m), permille(after.mem_mib, node.allocatable.mem_mib));
+}
+
+// Every field the filters, scores and preemption read from the incoming pod.
+bool same_scheduling_inputs(const Pod& a, const Pod& b) {
+  return a.requests == b.requests && a.priority == b.priority && a.node_selector == b.node_selector &&
+         a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
 std::string res_text(Resources r) { return std::to_string(r.cpu_m) + "m CPU / " + std::to_string(r.mem_mib) + "Mi"; }
@@ -48,9 +54,7 @@ std::vector<ScheduleResult> Scheduler::schedule_batch(std::span<const PodId> pod
       reference.cpu_m = std::max(reference.cpu_m, t.allocatable.cpu_m);
       reference.mem_mib = std::max(reference.mem_mib, t.allocatable.mem_mib);
     }
-    auto share = [&](const Pod& p) {
-      return reference.cpu_m > 0 ? dominant_share_permille(p.requests, reference) : std::int64_t{0};
-    };
+    auto share = [&](const Pod& p) { return dominant_share_permille(p.requests, reference); };
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
       const Pod& pa = state_.pod(pods[a]);
       const Pod& pb = state_.pod(pods[b]);
@@ -58,7 +62,24 @@ std::vector<ScheduleResult> Scheduler::schedule_batch(std::span<const PodId> pod
     });
   }
   std::vector<ScheduleResult> results(pods.size());
-  for (std::size_t i : order) results[i] = schedule_one(pods[i], now);
+  // A failed decision changes nothing, so until some pod binds, a pod identical to one that
+  // already failed in this batch fails the same way. Skipping it keeps a long queue of stuck
+  // pods (e.g. anti-affinity) from rescanning every node on every retry.
+  constexpr std::size_t kMaxRemembered = 16;  // bounds the per-pod comparison cost
+  std::vector<PodId> failed;                  // distinct failures since the last bind
+  for (std::size_t i : order) {
+    const Pod& pod = state_.pod(pods[i]);
+    if (std::any_of(failed.begin(), failed.end(),
+                    [&](PodId f) { return same_scheduling_inputs(state_.pod(f), pod); })) {
+      continue;  // results[i] stays "not bound"
+    }
+    results[i] = schedule_one(pods[i], now);
+    if (results[i].node) {
+      failed.clear();
+    } else if (failed.size() < kMaxRemembered) {
+      failed.push_back(pods[i]);
+    }
+  }
   return results;
 }
 

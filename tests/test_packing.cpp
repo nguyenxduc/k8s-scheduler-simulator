@@ -67,3 +67,8 @@ TEST(PackingTest, DominantShare) {
   EXPECT_EQ(dominant_share_permille({500, 100}, {1000, 1000}), 500);
   EXPECT_EQ(dominant_share_permille({100, 750}, {1000, 1000}), 750);
 }
+
+TEST(PackingTest, DominantShareIgnoresZeroReference) {
+  EXPECT_EQ(dominant_share_permille({500, 100}, {1000, 0}), 500);
+  EXPECT_EQ(dominant_share_permille({0, 0}, {0, 0}), 0);
+}

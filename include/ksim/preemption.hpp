@@ -3,6 +3,7 @@
 #include "ksim/cluster_state.hpp"
 #include "ksim/config.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -11,8 +12,9 @@
 namespace ksim {
 
 // Cost of evicting a pod. +1 so even priority-0 pods cost something: the objective then
-// also prefers fewer victims among equally-low-priority choices.
-inline std::int64_t victim_cost(const Pod& p) { return std::int64_t{p.priority} + 1; }
+// also prefers fewer victims among equally-low-priority choices. Negative priorities (valid
+// in Kubernetes) count as 0: a cost of 0 or less would reward evicting more pods.
+inline std::int64_t victim_cost(const Pod& p) { return std::int64_t{std::max(p.priority, 0)} + 1; }
 
 // kube-scheduler's heuristic. Eligible victims are pods on `node` with lower priority than
 // the preemptor. Remove them lowest priority first until the preemptor fits, then "reprieve"

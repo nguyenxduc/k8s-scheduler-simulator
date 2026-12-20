@@ -75,7 +75,7 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - Preemption is immediate: victims vanish and the preemptor binds in the same instant, with no graceful termination period.
 - The autoscaler adds nodes with no provisioning delay. It buys a node type for a pod only if the type's labels, zones and taints allow that pod, but it ignores anti-affinity. Pods waiting for new nodes retry at once when nodes are added, skipping their backoff.
 - A preempted or evicted pod restarts from scratch with its full duration.
-- Victim cost is Σ(priority + 1), not kube-scheduler's ordered list of tie-breakers.
+- Victim cost is Σ(priority + 1), with negative priorities counted as 0, not kube-scheduler's ordered list of tie-breakers.
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
 - Resources are CPU and memory only, as integers (millicores, MiB). There is no floating point in any scheduling decision.
 

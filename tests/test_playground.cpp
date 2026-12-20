@@ -397,3 +397,16 @@ TEST(PlaygroundTest, ConcurrentCallsAreSafe) {
   for (auto& th : threads) th.join();
   EXPECT_EQ(pg.state_json()["pods"].size(), 200u);
 }
+
+// QA: a 0-CPU or 0-memory node plus a pod with no requests killed the server with SIGFPE.
+TEST(PlaygroundTest, ZeroCapacityNodeDoesNotCrashAnyPlacement) {
+  for (const char* placement : {"kube-default", "best-fit", "first-fit", "ffd-batch"}) {
+    for (Resources cap : {Resources{0, 8000}, Resources{1000, 0}, Resources{0, 0}}) {
+      Playground pg(base_config(0), named("s", placement));
+      pg.add_local_node(spec_of("z", cap.cpu_m, cap.mem_mib), std::nullopt);
+      const PodId id = pg.add_local_pod(pod_of(0, 0), "p");
+      EXPECT_TRUE(pg.explain(id).chosen.has_value()) << placement;
+      EXPECT_TRUE(pg.schedule(id).chosen.has_value()) << placement;
+    }
+  }
+}
