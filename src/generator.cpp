@@ -5,6 +5,7 @@
 #include <cmath>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 namespace ksim {
 
@@ -41,6 +42,11 @@ constexpr std::array<std::uint64_t, 3> kPriorityWeights = {70, 20, 10};
 std::vector<Pod> generate_trace(const GeneratorConfig& config) {
   if (config.rate_per_s <= 0) throw std::invalid_argument("rate_per_s must be positive");
   if (config.mean_duration_ms <= 0) throw std::invalid_argument("mean_duration_ms must be positive");
+  // A sample is at most ~37 means (-ln of the smallest uniform01 step), so this keeps every
+  // duration within what a trace may hold.
+  if (config.mean_duration_ms > kMaxTimeMs / 64) {
+    throw std::invalid_argument("mean_duration_ms must be at most " + std::to_string(kMaxTimeMs / 64));
+  }
   if (config.anti_affinity_percent < 0 || config.anti_affinity_percent > 100) {
     throw std::invalid_argument("anti_affinity_percent must be 0..100");
   }
@@ -51,6 +57,7 @@ std::vector<Pod> generate_trace(const GeneratorConfig& config) {
   SimTime now = 0;
   for (std::uint64_t i = 0; i < config.pods; ++i) {
     now += exponential_ms(rng, mean_gap_ms);
+    if (now > kMaxTimeMs) throw std::invalid_argument("arrivals would pass " + std::to_string(kMaxTimeMs) + " ms; raise the rate or generate fewer pods");
     Pod p;
     p.arrival_ms = now;
     p.duration_ms = std::max<SimTime>(1, exponential_ms(rng, static_cast<double>(config.mean_duration_ms)));

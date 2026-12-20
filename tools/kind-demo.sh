@@ -7,6 +7,10 @@
 #   kind delete cluster --name "${KSIM_KIND_CLUSTER:-ksim-demo}"
 set -euo pipefail
 
+for tool in docker kind kubectl; do
+  command -v "$tool" >/dev/null || { echo "kind-demo.sh: '$tool' is not on PATH; it needs docker, kind and kubectl" >&2; exit 1; }
+done
+
 CLUSTER="${KSIM_KIND_CLUSTER:-ksim-demo}"
 CTX="kind-$CLUSTER"
 
@@ -25,7 +29,9 @@ EOF
 fi
 
 K=(kubectl --context "$CTX")
-mapfile -t WORKERS < <("${K[@]}" get nodes -l '!node-role.kubernetes.io/control-plane' -o name | sed 's|^node/||' | sort)
+# Not `mapfile < <(kubectl ...)`: a failing kubectl there would only show up as 0 workers.
+NODES=$("${K[@]}" get nodes -l '!node-role.kubernetes.io/control-plane' -o name)
+mapfile -t WORKERS < <(sed 's|^node/||' <<<"$NODES" | sort)
 [ "${#WORKERS[@]}" -eq 3 ] || { echo "expected 3 workers, found ${#WORKERS[@]}" >&2; exit 1; }
 
 "${K[@]}" label nodes "${WORKERS[0]}" disk=ssd --overwrite

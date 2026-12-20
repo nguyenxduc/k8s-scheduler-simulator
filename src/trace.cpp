@@ -85,6 +85,7 @@ void write_pairs(std::ostream& out, const auto& pairs) {
 }
 
 std::ifstream open(const std::filesystem::path& path) {
+  if (std::filesystem::is_directory(path)) throw InputError(path.string() + ":0: is a directory, not a file");
   std::ifstream in(path, std::ios::binary);
   if (!in) throw InputError(path.string() + ":0: cannot open file");
   return in;

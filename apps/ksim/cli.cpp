@@ -124,17 +124,27 @@ int cmd_run(std::span<const std::string_view> args, std::ostream& out) {
   SimInput input = load_input(f);
   StrategyConfig strategy = load_strategy_config(strategy_path);
 
+  // Open the result files before the run, so a bad --out fails now and not after it.
+  std::ofstream json, csv;
+  if (auto dir = f.optional("--out")) {
+    if (dir->empty()) throw UsageError("flag --out needs a directory");
+    std::error_code ec;
+    std::filesystem::create_directories(*dir, ec);
+    if (ec) throw InputError(*dir + ":0: cannot create directory: " + ec.message());
+    for (auto [file, name] : {std::pair{&json, "summary.json"}, std::pair{&csv, "timeline.csv"}}) {
+      file->open(std::filesystem::path(*dir) / name, std::ios::binary);
+      if (!*file) throw InputError((std::filesystem::path(*dir) / name).string() + ":0: cannot open for writing");
+    }
+  }
+
   Simulator sim(std::move(input), std::move(strategy), SimOptions{.check_invariants = f.has("--check-invariants")});
   const Summary summary = sim.run();
   out << summary_to_text(summary);
 
   if (auto dir = f.optional("--out")) {
-    std::filesystem::create_directories(*dir);
-    std::ofstream json(std::filesystem::path(*dir) / "summary.json", std::ios::binary);
     json << summary_to_json(summary) << '\n';
-    std::ofstream csv(std::filesystem::path(*dir) / "timeline.csv", std::ios::binary);
     write_timeline_csv(csv, sim.timeline());
-    if (!json || !csv) throw InputError(*dir + ":0: cannot write results");
+    if (!json.flush() || !csv.flush()) throw InputError(*dir + ":0: cannot write results");
   }
   return 0;
 }
@@ -179,7 +189,7 @@ int cmd_serve(std::span<const std::string_view> args, std::ostream& out) {
   o.kube_proxy = f.optional("--kube-proxy");
   o.cluster = f.optional("--cluster").value_or(o.cluster.string());
   o.strategy = f.optional("--strategy").value_or(o.strategy.string());
-  const std::string host = o.host;
+  const std::string host = o.host.find(':') == std::string::npos ? o.host : "[" + o.host + "]";  // IPv6
   Server server(std::move(o));
   out << "ksim serve: listening on http://" << host << ':' << server.bound_port() << "/" << std::endl;  // flushed: run() blocks
   server.run();

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -134,4 +135,43 @@ TEST_F(CliTest, BadTraceExit2) {
                   "--strategy", kSrc + "/examples/strategy-default.json"});
   EXPECT_EQ(r.code, 2);
   EXPECT_NE(r.err.find(":3:"), std::string::npos) << r.err;
+}
+
+// QA: an --out that cannot be created failed as "internal error" (exit 1), and only after the
+// whole simulation had run.
+TEST_F(CliTest, RunOutThatCannotBeWrittenFailsBeforeRunning) {
+  const std::string trace = gen_trace(20);
+  const std::string file = path("afile");
+  std::ofstream(file) << "x";
+  fs::create_directories(path("partial") + "/summary.json");  // a directory where a result file goes
+  for (const std::string& out : {file, file + "/sub", path("partial"), std::string()}) {
+    CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                    kSrc + "/examples/strategy-default.json", "--out", out});
+    EXPECT_EQ(r.code, 2) << out << ": " << r.err;
+    EXPECT_EQ(r.out.find("pods_scheduled"), std::string::npos) << "ran before failing: " << out;
+    EXPECT_EQ(r.err.find("internal error"), std::string::npos) << r.err;
+  }
+  EXPECT_FALSE(fs::exists(path("partial") + "/timeline.csv")) << "no partial results";
+}
+
+// QA: gen wrote durations that run then rejected (above the trace limit of 2^41 ms).
+TEST_F(CliTest, GenRefusesTracesRunCannotRead) {
+  CliRun r = cli({"gen", "--out", path("t.csv"), "--pods", "10", "--rate-per-s", "1", "--mean-duration-ms", "4000000000000"});
+  EXPECT_EQ(r.code, 2) << r.err;
+  const std::string ok = path("ok.csv");
+  r = cli({"gen", "--out", ok, "--pods", "2000", "--mean-duration-ms", std::to_string(ksim::kMaxTimeMs / 64)});
+  EXPECT_EQ(r.code, 0) << r.err;
+  EXPECT_EQ(ksim::load_trace(ok).size(), 2000u);
+}
+
+// QA: a directory given as a JSON or trace file said "empty input" / "expected header".
+TEST_F(CliTest, DirectoryInsteadOfFileSaysSo) {
+  const std::string trace = gen_trace(5);
+  CliRun r = cli({"run", "--cluster", dir.string(), "--trace", trace, "--strategy", kSrc + "/examples/strategy-default.json"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("is a directory"), std::string::npos) << r.err;
+  r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", dir.string(), "--strategy",
+           kSrc + "/examples/strategy-default.json"});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("is a directory"), std::string::npos) << r.err;
 }

@@ -148,9 +148,10 @@ Needs only Docker. The image builds in about a minute and runs as a non-root use
 docker build -t ksim .
 docker run --rm ksim            # four-strategy comparison on the sample trace
 
-# any ksim command; mount a folder to keep the output files
+# any ksim command; mount a folder to keep the output files. --user runs it as you, so it
+# can write to the folder and you own the files (the image's default user is uid 1000)
 mkdir -p results
-docker run --rm -v "$PWD/results:/app/results" ksim run --cluster examples/cluster.json \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/results:/app/results" ksim run --cluster examples/cluster.json \
        --trace examples/sample-trace.csv --strategy examples/strategy-default.json --out results/default
 
 docker run --rm --entrypoint ksim_bench ksim   # micro-benchmarks
