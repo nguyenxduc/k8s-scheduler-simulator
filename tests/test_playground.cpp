@@ -410,3 +410,73 @@ TEST(PlaygroundTest, ZeroCapacityNodeDoesNotCrashAnyPlacement) {
     }
   }
 }
+
+// The demo scenarios in web/scenarios/ promise outcomes in their UI hints; keep them true.
+TEST(PlaygroundTest, DemoScenariosLoadAndMatchTheirHints) {
+  const std::string dir = std::string(KSIM_SOURCE_DIR) + "/web/scenarios/";
+  auto load = [&](const std::string& file, Playground& pg) {
+    std::ifstream in(dir + file + ".json");
+    ASSERT_TRUE(in) << file;
+    pg.import_snapshot(json::parse(in));
+    const json state = pg.state_json();  // keep it alive: the loop below borrows from it
+    for (const json& p : state["pods"]) {  // every pod the file binds really runs
+      if (!p["node"].is_null()) {
+        EXPECT_EQ(p["state"], "running") << file << " " << p["name"];
+      }
+    }
+  };
+  auto id_of = [](const Playground& pg, const std::string& name) {
+    const json state = pg.state_json();
+    for (const json& p : state["pods"])
+      if (p["name"] == name) return p["id"].get<PodId>();
+    ADD_FAILURE() << "no pod " << name;
+    return PodId{0};
+  };
+  auto chosen = [](const Playground& pg, PodId id) {
+    const auto c = pg.explain(id).chosen;
+    return c ? pg.node_name(*c).value_or("?") : std::string("none");
+  };
+  auto victims = [](const Playground& pg, PodId id) {
+    std::vector<std::string> out;
+    const auto plan = pg.explain(id).preemption;
+    if (plan) {
+      for (PodId v : plan->victims) out.push_back(pg.pod_name(v).value_or("?"));
+    }
+    return out;
+  };
+  auto with = [](Playground& pg, auto change) {
+    StrategyConfig s = parse_strategy_config(pg.export_snapshot()["strategy"].dump(), "test");
+    change(s);
+    pg.set_strategy(s);
+  };
+
+  Playground pg(base_config(0), StrategyConfig{});
+  load("1-filter-and-score", pg);
+  EXPECT_EQ(chosen(pg, id_of(pg, "web-1")), "node-b");
+
+  load("2-constraints", pg);
+  EXPECT_EQ(chosen(pg, id_of(pg, "db-1")), "node-1");
+  EXPECT_EQ(chosen(pg, id_of(pg, "gpu-job")), "node-2");
+  EXPECT_EQ(chosen(pg, id_of(pg, "web-2")), "node-2");
+  EXPECT_EQ(chosen(pg, id_of(pg, "web-3")), "node-3");
+
+  load("3-spread-vs-pack", pg);
+  const PodId a = id_of(pg, "pod-a");
+  EXPECT_EQ(chosen(pg, a), "node-3");
+  for (const char* placement : {"first-fit", "best-fit"}) {
+    with(pg, [&](StrategyConfig& s) { s.placement = placement; });
+    EXPECT_EQ(chosen(pg, a), "node-1") << placement;
+  }
+
+  load("4-preemption", pg);
+  const PodId vip = id_of(pg, "vip");
+  EXPECT_EQ(victims(pg, vip), std::vector<std::string>{"cache"});
+  with(pg, [](StrategyConfig& s) { s.preemption = "greedy"; });
+  EXPECT_EQ(victims(pg, vip), (std::vector<std::string>{"batch-a", "batch-b"}));
+  with(pg, [](StrategyConfig& s) { s.preemption = "none"; });
+  EXPECT_EQ(chosen(pg, vip), "none");
+
+  load("5-no-feasible-node", pg);
+  EXPECT_EQ(chosen(pg, id_of(pg, "huge")), "none");
+  EXPECT_EQ(chosen(pg, id_of(pg, "needs-nvme")), "none");
+}

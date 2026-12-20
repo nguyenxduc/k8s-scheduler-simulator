@@ -8,6 +8,20 @@ const SCORES = ["LeastAllocated", "MostAllocated", "BalancedAllocation"];
 
 const $ = (id) => document.getElementById(id);
 
+// Demo scenarios: snapshot files in web/scenarios/, each with what to try after loading it.
+const SCENARIOS = [
+  { file: "1-filter-and-score", title: "1. Filter and score",
+    hint: "Press Schedule on web-1. node-c fails TaintToleration (dedicated=gpu); node-a and node-b pass and are scored. node-b wins: it is emptier, so LeastAllocated gives it more points." },
+  { file: "2-constraints", title: "2. Selectors, taints, anti-affinity",
+    hint: "Explain each pending pod. db-1: only node-1 has disk=ssd. gpu-job: tolerating the taint only allows node-3, it does not force it. web-2: node-1 already runs app=web (hostname anti-affinity). web-3: zone a already has app=web, so only node-3 in zone b is left." },
+  { file: "3-spread-vs-pack", title: "3. Spread vs pack",
+    hint: "Explain pod-a: kube-default spreads it to the empty node-3. Then set Placement to first-fit or best-fit, Apply strategy, and Explain again: it packs onto the busiest node-1." },
+  { file: "4-preemption", title: "4. Preemption: greedy vs DP",
+    hint: "node-1 is full. Explain vip (priority 1000): dp-knapsack evicts only cache (cost 51). Switch Preemption to greedy and Explain again: it evicts batch-a and batch-b (cost 82). With none, vip stays pending." },
+  { file: "5-no-feasible-node", title: "5. No node fits",
+    hint: "Explain huge: every node fails NodeResourcesFit (16000m CPU asked, 4000m per node). Explain needs-nvme: every node fails NodeSelector (no disk=nvme). Both stay pending." },
+];
+
 // "a=b, c=d" -> {a: "b", c: "d"}
 function parseLabels(text, what) {
   const out = {};
@@ -363,6 +377,17 @@ document.addEventListener("DOMContentLoaded", () => {
     el("a", { href: url, download: "ksim-snapshot.json" }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, "Snapshot downloaded as ksim-snapshot.json."));
+  for (const s of SCENARIOS) $("sel-scenario").append(el("option", { value: s.file }, s.title));
+  $("btn-scenario").addEventListener("click", () => {
+    const s = SCENARIOS.find((x) => x.file === $("sel-scenario").value);
+    if (!confirm(`Load "${s.title}"? It replaces every local node and pod and the strategy.`)) return;
+    run($("msg-cluster"), async () => {
+      const r = await fetch(`scenarios/${s.file}.json`);
+      if (!r.ok) throw new Error(`scenario file missing (HTTP ${r.status})`);
+      await api("POST", "/api/snapshot", await r.text());
+      $("scenario-hint").textContent = s.hint;
+    }, `Loaded "${s.title}".`);
+  });
   $("file-snapshot").addEventListener("change", (e) => upload(e.target, "/api/snapshot", $("msg-cluster"), "Imported snapshot"));
   $("file-kubectl").addEventListener("change", (e) => upload(e.target, "/api/import/kubectl", $("msg-cluster"), "Imported kubectl JSON"));
   $("btn-reset").addEventListener("click", () => {

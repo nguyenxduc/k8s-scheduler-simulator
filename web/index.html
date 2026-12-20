@@ -28,6 +28,11 @@
           <label class="file">Import kubectl JSON <input type="file" id="file-kubectl" accept=".json,application/json"></label>
           <button type="button" id="btn-reset" class="danger">Reset</button>
         </div>
+        <div class="row">
+          <label>Demo scenario <select id="sel-scenario"></select></label>
+          <button type="button" id="btn-scenario">Load scenario</button>
+        </div>
+        <p class="note" id="scenario-hint"></p>
         <p class="msg" id="msg-cluster" role="status"></p>
       </section>
 

@@ -112,6 +112,12 @@ Flags: `--port N` (default 3000), `--host ADDR` (default `127.0.0.1`), `--web-di
 default `examples/cluster.json`), `--strategy FILE`. The front end is plain HTML, CSS and
 JavaScript in `web/`, with no build step and no CDN.
 
+**Demo scenarios.** The Playground's "Demo scenario" menu loads a prepared cluster and
+pods, with a note on what to try: (1) filter then score, (2) node selectors, taints and
+anti-affinity, (3) spread vs pack, (4) greedy vs DP preemption, (5) a pod no node can take.
+They are snapshot files in `web/scenarios/`; a test checks each one still gives the outcome
+its note describes.
+
 **Playground tab.** Add nodes and pods, then press Schedule or Explain. The explanation table
 has one row per node: every filter (pass, or the reason it failed), every score plugin (raw
 score × weight), the total, and the chosen node. Preemption shows its victims. Each pod keeps

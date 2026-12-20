@@ -1,0 +1,175 @@
+{
+  "format_version": 1,
+  "strategy": {
+    "autoscaler": "greedy",
+    "backoff": {
+      "initial_ms": 1000,
+      "max_ms": 10000
+    },
+    "dp": {
+      "autoscale_cpu_unit_m": 1000,
+      "autoscale_mem_unit_mib": 1024,
+      "max_cells": 4000000,
+      "preempt_cpu_unit_m": 100,
+      "preempt_mem_unit_mib": 256
+    },
+    "name": "kube-default",
+    "placement": "kube-default",
+    "preemption": "dp-knapsack",
+    "sample_percent": 100,
+    "score_weights": {
+      "balanced_allocation": 1,
+      "least_allocated": 1,
+      "most_allocated": 0
+    },
+    "search": "segtree",
+    "seed": 42,
+    "threads": 1,
+    "timeline_interval_ms": 60000
+  },
+  "nodes": [
+    {
+      "name": "node-1",
+      "allocatable": {
+        "cpu_m": 4000,
+        "mem_mib": 16384
+      },
+      "hourly_cost_cents": 20,
+      "labels": {
+        "zone": "a",
+        "disk": "ssd"
+      },
+      "taints": [],
+      "schedulable": true
+    },
+    {
+      "name": "node-2",
+      "allocatable": {
+        "cpu_m": 4000,
+        "mem_mib": 16384
+      },
+      "hourly_cost_cents": 20,
+      "labels": {
+        "zone": "a"
+      },
+      "taints": [],
+      "schedulable": true
+    },
+    {
+      "name": "node-3",
+      "allocatable": {
+        "cpu_m": 4000,
+        "mem_mib": 16384
+      },
+      "hourly_cost_cents": 20,
+      "labels": {
+        "zone": "b"
+      },
+      "taints": [
+        {
+          "key": "dedicated",
+          "value": "gpu"
+        }
+      ],
+      "schedulable": true
+    }
+  ],
+  "pods": [
+    {
+      "name": "web-1",
+      "requests": {
+        "cpu_m": 500,
+        "mem_mib": 1024
+      },
+      "priority": 0,
+      "labels": {
+        "app": "web"
+      },
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": "node-1"
+    },
+    {
+      "name": "db-1",
+      "requests": {
+        "cpu_m": 500,
+        "mem_mib": 1024
+      },
+      "priority": 0,
+      "labels": {},
+      "node_selector": {
+        "disk": "ssd"
+      },
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": null
+    },
+    {
+      "name": "gpu-job",
+      "requests": {
+        "cpu_m": 500,
+        "mem_mib": 1024
+      },
+      "priority": 0,
+      "labels": {},
+      "node_selector": {},
+      "tolerations": [
+        {
+          "key": "dedicated",
+          "value": "gpu"
+        }
+      ],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": null
+    },
+    {
+      "name": "web-2",
+      "requests": {
+        "cpu_m": 500,
+        "mem_mib": 1024
+      },
+      "priority": 0,
+      "labels": {
+        "app": "web"
+      },
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": {
+        "topology_key": "hostname",
+        "key": "app",
+        "value": "web"
+      },
+      "evictable": true,
+      "node": null
+    },
+    {
+      "name": "web-3",
+      "requests": {
+        "cpu_m": 500,
+        "mem_mib": 1024
+      },
+      "priority": 0,
+      "labels": {
+        "app": "web"
+      },
+      "node_selector": {},
+      "tolerations": [
+        {
+          "key": "dedicated",
+          "value": "gpu"
+        }
+      ],
+      "anti_affinity": {
+        "topology_key": "zone",
+        "key": "app",
+        "value": "web"
+      },
+      "evictable": true,
+      "node": null
+    }
+  ]
+}

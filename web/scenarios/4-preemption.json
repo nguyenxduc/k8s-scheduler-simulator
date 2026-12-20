@@ -1,0 +1,101 @@
+{
+  "format_version": 1,
+  "strategy": {
+    "autoscaler": "greedy",
+    "backoff": {
+      "initial_ms": 1000,
+      "max_ms": 10000
+    },
+    "dp": {
+      "autoscale_cpu_unit_m": 1000,
+      "autoscale_mem_unit_mib": 1024,
+      "max_cells": 4000000,
+      "preempt_cpu_unit_m": 100,
+      "preempt_mem_unit_mib": 256
+    },
+    "name": "kube-default",
+    "placement": "kube-default",
+    "preemption": "dp-knapsack",
+    "sample_percent": 100,
+    "score_weights": {
+      "balanced_allocation": 1,
+      "least_allocated": 1,
+      "most_allocated": 0
+    },
+    "search": "segtree",
+    "seed": 42,
+    "threads": 1,
+    "timeline_interval_ms": 60000
+  },
+  "nodes": [
+    {
+      "name": "node-1",
+      "allocatable": {
+        "cpu_m": 4000,
+        "mem_mib": 16384
+      },
+      "hourly_cost_cents": 20,
+      "labels": {},
+      "taints": [],
+      "schedulable": true
+    }
+  ],
+  "pods": [
+    {
+      "name": "batch-a",
+      "requests": {
+        "cpu_m": 1000,
+        "mem_mib": 1024
+      },
+      "priority": 40,
+      "labels": {},
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": "node-1"
+    },
+    {
+      "name": "batch-b",
+      "requests": {
+        "cpu_m": 1000,
+        "mem_mib": 1024
+      },
+      "priority": 40,
+      "labels": {},
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": "node-1"
+    },
+    {
+      "name": "cache",
+      "requests": {
+        "cpu_m": 2000,
+        "mem_mib": 2048
+      },
+      "priority": 50,
+      "labels": {},
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": "node-1"
+    },
+    {
+      "name": "vip",
+      "requests": {
+        "cpu_m": 2000,
+        "mem_mib": 2048
+      },
+      "priority": 1000,
+      "labels": {},
+      "node_selector": {},
+      "tolerations": [],
+      "anti_affinity": null,
+      "evictable": true,
+      "node": null
+    }
+  ]
+}
