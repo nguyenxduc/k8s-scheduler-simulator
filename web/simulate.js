@@ -90,7 +90,11 @@ function renderJob() {
   const shown = simResult ?? { s, keys: simJob.keys };
   renderCompare(shown.s, shown.keys);
   renderCharts(shown.s, shown.keys);
-  if (shown.s !== s) $("sim-empty").textContent = "Showing the previous run's results: this run has none yet.";
+  if (shown.s !== s) {
+    $("sim-empty").textContent = "Showing the previous run's results: this run "
+      + (running ? "has none yet." : s && s.state === "cancelled" ? "was cancelled before any strategy finished."
+        : simJob.lost ? "was lost before any strategy finished." : "failed before any strategy finished.");
+  }
 }
 
 function renderCompare(s, keys) {

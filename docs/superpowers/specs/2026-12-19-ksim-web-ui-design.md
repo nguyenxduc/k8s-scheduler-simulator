@@ -134,6 +134,8 @@ The user runs `kubectl proxy` themselves.
   3. `GET ...?watch=true&resourceVersion=<rv>&allowWatchBookmarks=true`, read the chunked
      stream of newline-delimited JSON events: `ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`
      (update the remembered version only), `ERROR`.
+     The watch URL also carries `timeoutSeconds=50`, so the API server ends each watch before
+     the 60 s read timeout that catches a frozen proxy; ksim then re-watches from the last version.
   4. On `410 Gone` or an `ERROR` event with code 410: go back to step 1.
   5. On a dropped connection: reconnect from the last version, with backoff 1 s doubling to
      30 s; after a successful event, reset the backoff.

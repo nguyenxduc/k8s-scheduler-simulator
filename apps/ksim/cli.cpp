@@ -124,16 +124,20 @@ int cmd_run(std::span<const std::string_view> args, std::ostream& out) {
   SimInput input = load_input(f);
   StrategyConfig strategy = load_strategy_config(strategy_path);
 
-  // Open the result files before the run, so a bad --out fails now and not after it.
-  std::ofstream json, csv;
+  // Check the result files are writable before the run, so a bad --out fails now and not after
+  // it. Append mode leaves earlier results intact if the run then fails.
+  const auto result = [&](const char* name) { return std::filesystem::path(*f.optional("--out")) / name; };
   if (auto dir = f.optional("--out")) {
     if (dir->empty()) throw UsageError("flag --out needs a directory");
     std::error_code ec;
     std::filesystem::create_directories(*dir, ec);
     if (ec) throw InputError(*dir + ":0: cannot create directory: " + ec.message());
-    for (auto [file, name] : {std::pair{&json, "summary.json"}, std::pair{&csv, "timeline.csv"}}) {
-      file->open(std::filesystem::path(*dir) / name, std::ios::binary);
-      if (!*file) throw InputError((std::filesystem::path(*dir) / name).string() + ":0: cannot open for writing");
+    for (const char* name : {"summary.json", "timeline.csv"}) {
+      const bool existed = std::filesystem::exists(result(name), ec);
+      if (!std::ofstream(result(name), std::ios::binary | std::ios::app)) {
+        throw InputError(result(name).string() + ":0: cannot open for writing");
+      }
+      if (!existed) std::filesystem::remove(result(name), ec);
     }
   }
 
@@ -142,6 +146,8 @@ int cmd_run(std::span<const std::string_view> args, std::ostream& out) {
   out << summary_to_text(summary);
 
   if (auto dir = f.optional("--out")) {
+    std::ofstream json(result("summary.json"), std::ios::binary);
+    std::ofstream csv(result("timeline.csv"), std::ios::binary);
     json << summary_to_json(summary) << '\n';
     write_timeline_csv(csv, sim.timeline());
     if (!json.flush() || !csv.flush()) throw InputError(*dir + ":0: cannot write results");

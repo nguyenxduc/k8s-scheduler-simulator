@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -152,6 +153,28 @@ TEST_F(CliTest, RunOutThatCannotBeWrittenFailsBeforeRunning) {
     EXPECT_EQ(r.err.find("internal error"), std::string::npos) << r.err;
   }
   EXPECT_FALSE(fs::exists(path("partial") + "/timeline.csv")) << "no partial results";
+}
+
+// Review: --out was opened (and truncated) before the run, so a run failing mid-way emptied the
+// previous results.
+TEST_F(CliTest, RunFailingMidwayKeepsPreviousResults) {
+  const std::string trace = gen_trace(20);
+  const std::string out = path("results");
+  fs::create_directories(out);
+  std::ofstream(out + "/summary.json") << "old summary";
+  std::ofstream(out + "/timeline.csv") << "old timeline";
+  const std::string events = path("events.csv");
+  std::ofstream(events) << "time_ms,action,target\n1000,fail,no-such-node\n";
+  CliRun r = cli({"run", "--cluster", kSrc + "/examples/cluster.json", "--trace", trace, "--strategy",
+                  kSrc + "/examples/strategy-default.json", "--node-events", events, "--out", out});
+  EXPECT_EQ(r.code, 2) << r.err;
+  EXPECT_NE(r.err.find("no live node"), std::string::npos) << r.err;
+  auto content = [](const std::string& file) {
+    std::ifstream in(file);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  EXPECT_EQ(content(out + "/summary.json"), "old summary");
+  EXPECT_EQ(content(out + "/timeline.csv"), "old timeline");
 }
 
 // QA: gen wrote durations that run then rejected (above the trace limit of 2^41 ms).

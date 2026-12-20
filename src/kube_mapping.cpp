@@ -66,7 +66,7 @@ std::int64_t scale(std::string_view q, bool mem, bool round_up) {
   // the digits drop, so a longer integer part is out of range.
   if (static_cast<std::int64_t>(d.size()) + e > 40) bad(q, "too large");
   if (e > 0) d.append(static_cast<std::size_t>(e), '0');
-  if (s > 0) {  // times 2^s (s <= 40): digit * 2^s + carry fits in 64 bits
+  if (s > 0) {  // times 2^s (s <= 60, CPU Ei): carry < 2^s, so digit * 2^s + carry < 10 * 2^60 < 2^64
     std::uint64_t carry = 0;
     for (auto it = d.rbegin(); it != d.rend(); ++it) {
       const std::uint64_t v = static_cast<std::uint64_t>(*it - '0') * (std::uint64_t{1} << s) + carry;

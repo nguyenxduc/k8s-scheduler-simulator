@@ -651,6 +651,22 @@ TEST(ServerTest, SecondServerOnTheSamePortFails) {
   }
 }
 
+// Review: a restart must rebind the port at once, though the last run's connections sit in
+// TIME_WAIT (proves the Windows socket options on the Windows CI runner).
+TEST(ServerTest, RestartRightAfterCloseRebinds) {
+  int port = 0;
+  {
+    Running s;
+    port = s.server.bound_port();
+    s.get("/api/state");
+  }
+  ServeOptions o = options();
+  o.port = port;
+  Running again{o};
+  EXPECT_EQ(again.server.bound_port(), port);
+  again.get("/api/state");
+}
+
 // QA: malformed kubectl documents were accepted as empty or zero objects, or failed with raw
 // JSON-library text.
 TEST(ServerTest, KubectlImportRejectsMalformedShapes) {

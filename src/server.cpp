@@ -292,13 +292,12 @@ Server::Server(ServeOptions options)
   // stalled sockets still would; move to an event loop if that ever matters on localhost.
   http_->new_task_queue = [] { return new httplib::ThreadPool(CPPHTTPLIB_THREAD_POOL_COUNT, 1024); };
   // httplib's default SO_REUSEPORT lets a second server bind the same port and take half the
-  // requests. Allow only a quick restart (TIME_WAIT) on POSIX; on Windows refuse sharing.
-  http_->set_socket_options([](socket_t sock) {
-#ifdef _WIN32
-    httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
-#else
+  // requests. Allow only a quick restart (TIME_WAIT) on POSIX.
+  http_->set_socket_options([]([[maybe_unused]] socket_t sock) {
+#ifndef _WIN32
     httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
 #endif
+    // Windows: none; its default refuses a second listener, and unlike SO_EXCLUSIVEADDRUSE allows a rebind while old connections linger.
   });
   routes();
   port_ = opt_.port == 0 ? http_->bind_to_any_port(opt_.host) : (http_->bind_to_port(opt_.host, opt_.port) ? opt_.port : -1);
@@ -360,8 +359,12 @@ void Server::routes() {
     if (!res.body.empty()) return;
     if (res.status == httplib::StatusCode::NotFound_404) {
       std::string allow;
-      for (const auto& [re, method] : *table) {
-        if (std::regex_match(req.path, re)) allow += (allow.empty() ? "" : ", ") + method;
+      try {  // httplib does not catch exceptions thrown by the error handler
+        for (const auto& [re, method] : *table) {
+          if (std::regex_match(req.path, re)) allow += (allow.empty() ? "" : ", ") + method;
+        }
+      } catch (...) {
+        allow.clear();
       }
       if (!allow.empty()) {
         res.status = httplib::StatusCode::MethodNotAllowed_405;

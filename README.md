@@ -78,6 +78,7 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - Victim cost is Σ(priority + 1), with negative priorities counted as 0, not kube-scheduler's ordered list of tie-breakers.
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
 - Resources are CPU and memory only, as integers (millicores, MiB). There is no floating point in any scheduling decision.
+- A pending pod with the same requests and constraints as one that just failed in the same scheduling pass is skipped as still unschedulable, so `decision_us_p50`/`decision_us_p99` do not count it.
 
 ## Web UI
 
@@ -219,12 +220,12 @@ A strategy file picks the placement (`kube-default`, `first-fit`, `best-fit`, `f
 node search (`segtree`, `linear`), `sample_percent` (score only the first N% of feasible
 nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemption (`none`, `greedy`,
 `dp-knapsack`), autoscaler (`greedy`, `dp-cover`), DP grid sizes and thread count. See
-`examples/`. To replay the real Alibaba trace or draw the charts, see
+`examples/`. Unknown fields in a strategy file are an error, so a misspelled key cannot be silently ignored. To replay the real Alibaba trace or draw the charts, see
 [tools/README.md](tools/README.md).
 
 ## Testing
 
-`ctest --preset debug` runs 241 tests.
+`ctest --preset debug` runs the whole suite.
 
 - **Brute-force checks:** the preemption DP, the packing DP and the autoscaler cover DP are each compared against exhaustive search on hundreds of random small cases.
 - **Invariants:** with `--check-invariants` (on in most simulator tests), `ClusterState` re-checks after every simulated instant that node allocations equal the sum of their pods' requests, no node is over capacity, and every running pod is on a live node.

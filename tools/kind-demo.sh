@@ -31,7 +31,7 @@ fi
 K=(kubectl --context "$CTX")
 # Not `mapfile < <(kubectl ...)`: a failing kubectl there would only show up as 0 workers.
 NODES=$("${K[@]}" get nodes -l '!node-role.kubernetes.io/control-plane' -o name)
-mapfile -t WORKERS < <(sed 's|^node/||' <<<"$NODES" | sort)
+mapfile -t WORKERS < <(sed -n 's|^node/||p' <<<"$NODES" | sort)  # -n...p: no empty line when there are no workers
 [ "${#WORKERS[@]}" -eq 3 ] || { echo "expected 3 workers, found ${#WORKERS[@]}" >&2; exit 1; }
 
 "${K[@]}" label nodes "${WORKERS[0]}" disk=ssd --overwrite
