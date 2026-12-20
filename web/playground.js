@@ -178,7 +178,9 @@ function renderExplanation(box, ex, title) {
   const anyScores = ex.nodes.some((n) => n.scores.length);
   const note = anyScores
     ? "Score plugins already return 0–100, so there is no separate normalize step: weighted = raw × weight; total = sum of weighted."
-    : "No scores for this strategy: feasible nodes show the placement rule in the Note column instead.";
+    : !ex.nodes.some((n) => n.feasible)
+      ? "No node passed every filter, so no node was scored."
+      : "No scores for this strategy: feasible nodes show the placement rule in the Note column instead.";
 
   const head = el("tr", null, el("th", { scope: "col" }, "Node"),
     FILTERS.map((f) => el("th", { scope: "col" }, f)),
@@ -249,6 +251,7 @@ function renderStrategy(s) {
   lastStrategy = key;
   const st = s.strategy;
   for (const f of ["placement", "search", "sample_percent", "preemption", "name"]) form.elements[f].value = st[f];
+  form.dataset.placement = st.placement;
   for (const w of ["least_allocated", "most_allocated", "balanced_allocation"]) form.elements[w].value = st.score_weights[w];
 }
 
@@ -329,12 +332,11 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   const sf = $("form-strategy");
-  let prevPlacement = null;
-  sf.elements.placement.addEventListener("focus", () => { prevPlacement = sf.elements.placement.value; });
   sf.elements.placement.addEventListener("change", () => {
-    // keep the strategy name in step with the placement unless the user named it
-    if (sf.elements.name.value === prevPlacement) sf.elements.name.value = sf.elements.placement.value;
-    prevPlacement = sf.elements.placement.value;
+    // keep the strategy name in step with the placement unless the user named it; the previous
+    // placement is kept on the form, as a select is not always focused before it changes
+    if (sf.elements.name.value === sf.dataset.placement) sf.elements.name.value = sf.elements.placement.value;
+    sf.dataset.placement = sf.elements.placement.value;
   });
   sf.addEventListener("submit", (e) => {
     e.preventDefault();

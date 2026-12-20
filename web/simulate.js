@@ -24,6 +24,7 @@ let simJob = null;      // {id, keys: strategy keys in request order, status: la
 const JOB_KEY = "ksim-simulate-job";  // sessionStorage: {id, keys} of a running job, so a reload can pick it up
 let simTimer = null;
 let simShown = "";      // "state:rows" the table and charts were last drawn for
+let simResult = null;   // {s, keys}: the last run with rows; shown until a newer run has rows of its own
 
 const simLabel = (key, row) => row.strategy + (key === "playground" ? " (playground)" : "");
 
@@ -84,11 +85,15 @@ function renderJob() {
   const key = s ? `${s.state}:${s.rows.length}` : "";
   if (key === simShown) return;
   simShown = key;
-  renderCompare(s);
-  renderCharts(s);
+  if (s && s.rows.length) simResult = { s, keys: simJob.keys };
+  // A new run (or one cancelled before its first strategy finished) keeps the last results up.
+  const shown = simResult ?? { s, keys: simJob.keys };
+  renderCompare(shown.s, shown.keys);
+  renderCharts(shown.s, shown.keys);
+  if (shown.s !== s) $("sim-empty").textContent = "Showing the previous run's results: this run has none yet.";
 }
 
-function renderCompare(s) {
+function renderCompare(s, keys) {
   const rows = s ? s.rows : [];
   const priced = rows.length > 1 && rows.every((r) => r.cost_usd !== null);
   const cheapest = priced ? Math.min(...rows.map((r) => r.cost_usd)) : null;
@@ -96,8 +101,8 @@ function renderCompare(s) {
     const m = r.summary;
     const best = cheapest !== null && r.cost_usd === cheapest;
     return el("tr", { className: best ? "cheapest" : "" },
-      el("th", { scope: "row" }, el("span", { className: "key", style: "background:" + colorOf(simJob.keys[i]), "aria-hidden": "true" }),
-        simLabel(simJob.keys[i], r), best ? el("span", { className: "badge ok" }, "cheapest") : null),
+      el("th", { scope: "row" }, el("span", { className: "key", style: "background:" + colorOf(keys[i]), "aria-hidden": "true" }),
+        simLabel(keys[i], r), best ? el("span", { className: "badge ok" }, "cheapest") : null),
       [m.pods_scheduled, m.pods_unschedulable, m.preemptions, Math.trunc(m.pending_ms_p99), m.cpu_util_avg.toFixed(3),
         m.mem_util_avg.toFixed(3), m.nodes_peak, r.cost_usd === null ? "N/A" : r.cost_usd.toFixed(2),
         m.wall.decision_us_p99, m.dp_fallbacks].map((v) => el("td", { className: "num" }, v)));
@@ -111,13 +116,13 @@ function renderCompare(s) {
     unpriced.length > UNPRICED_SHOWN ? ` and ${unpriced.length - UNPRICED_SHOWN} more.` : "."] : []));
 }
 
-function renderCharts(s) {
+function renderCharts(s, keys) {
   const rows = s ? s.rows : [];
   if (!rows.length) {
     $("sim-charts").replaceChildren();
     return;
   }
-  const series = (pick) => rows.map((r, i) => ({ name: simLabel(simJob.keys[i], r), color: colorOf(simJob.keys[i]),
+  const series = (pick) => rows.map((r, i) => ({ name: simLabel(keys[i], r), color: colorOf(keys[i]),
     points: r.timeline.map((t) => [t.time_ms, pick(t)]) }));
   $("sim-charts").replaceChildren(
     lineChart({ id: "cpu", title: "CPU allocated (%) over simulated time", series: series((t) => t.cpu_util * 100),
@@ -138,6 +143,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
+    $("sim-state").textContent = "";  // the last run's state would sit next to this run's error
     run($("msg-sim"), async () => {
       const keys = [...form.querySelectorAll('input[name="strategy"]:checked')].map((c) => c.value);
       if (!keys.length) throw new Error("Pick at least one strategy.");
