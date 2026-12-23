@@ -16,6 +16,7 @@ add_executable(ksim_tests
   test_preemption.cpp
   test_packing.cpp
   test_thread_pool.cpp
+  test_task_pool.cpp
   test_autoscaler.cpp
   test_explain.cpp
   test_kube_mapping.cpp

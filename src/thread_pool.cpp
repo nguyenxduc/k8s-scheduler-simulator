@@ -36,30 +36,35 @@ ThreadPool::~ThreadPool() {
   // workers_ (jthread) join as members are destroyed.
 }
 
-void ThreadPool::run_chunk(std::uint32_t index) {
-  const std::size_t chunk = (n_ + threads_ - 1) / threads_;
-  const std::size_t begin = std::min(n_, index * chunk);
-  const std::size_t end = std::min(n_, begin + chunk);
-  errors_[index] = nullptr;
-  if (begin >= end) return;
-  try {
-    (*job_)(begin, end);
-  } catch (...) {
-    errors_[index] = std::current_exception();
+void ThreadPool::run_chunks(std::uint32_t index) {
+  errors_[index].what = nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  while (true) {
+    const std::size_t begin = next_.fetch_add(grain_, std::memory_order_relaxed);
+    if (begin >= n_) break;
+    try {
+      (*job_)(begin, std::min(n_, begin + grain_));
+    } catch (...) {
+      // A thread claims chunks in ascending order, so its first error is its lowest.
+      if (!errors_[index].what) errors_[index] = {begin, std::current_exception()};
+    }
   }
+  busy_ns_.fetch_add(std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
 }
 
-void ThreadPool::parallel_for(std::size_t n, const std::function<void(std::size_t, std::size_t)>& fn) {
+void ThreadPool::parallel_for(std::size_t n, const std::function<void(std::size_t, std::size_t)>& fn, std::size_t grain) {
   if (n == 0) return;
   {
     std::lock_guard lock(mu_);
     job_ = &fn;
     n_ = n;
+    grain_ = grain != 0 ? grain : (n + threads_ - 1) / threads_;
+    next_.store(0, std::memory_order_relaxed);
     remaining_.store(threads_ - 1, std::memory_order_relaxed);
-    generation_.fetch_add(1, std::memory_order_release);  // publishes job_, n_, remaining_
+    generation_.fetch_add(1, std::memory_order_release);  // publishes the fields above
   }
   start_cv_.notify_all();
-  run_chunk(0);  // the caller does a share instead of waiting idle
+  run_chunks(0);  // the caller does a share instead of waiting idle
 
   spin_until([&] { return remaining_.load(std::memory_order_acquire) == 0; });
   if (remaining_.load(std::memory_order_acquire) != 0) {
@@ -67,9 +72,11 @@ void ThreadPool::parallel_for(std::size_t n, const std::function<void(std::size_
     done_cv_.wait(lock, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
   }
   job_ = nullptr;
-  for (const auto& e : errors_) {
-    if (e) std::rethrow_exception(e);
+  const Error* first = nullptr;
+  for (const Error& e : errors_) {
+    if (e.what && (first == nullptr || e.begin < first->begin)) first = &e;
   }
+  if (first != nullptr) std::rethrow_exception(first->what);
 }
 
 void ThreadPool::work(std::uint32_t index) {
@@ -84,8 +91,8 @@ void ThreadPool::work(std::uint32_t index) {
     }
     if (stopping_.load()) return;
     seen = generation_.load(std::memory_order_acquire);
-    run_chunk(index);
-    // acq_rel: this chunk's writes happen-before the caller's acquire load that sees 0.
+    run_chunks(index);
+    // acq_rel: this thread's writes happen-before the caller's acquire load that sees 0.
     if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       std::lock_guard lock(mu_);  // the caller checks its predicate under mu_: no lost wake-up
       done_cv_.notify_one();

@@ -3,7 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 using ksim::ThreadPool;
@@ -44,4 +47,44 @@ TEST(ThreadPoolTest, FewerItemsThanThreads) {
   std::atomic<int> total{0};
   pool.parallel_for(3, [&](std::size_t b, std::size_t e) { total += static_cast<int>(e - b); });
   EXPECT_EQ(total.load(), 3);
+}
+
+TEST(ThreadPoolTest, GrainSplitsIntoThatSize) {
+  ThreadPool pool(4);
+  std::vector<std::atomic<int>> hits(1000);
+  std::atomic<int> chunks{0};
+  std::atomic<bool> aligned{true};
+  pool.parallel_for(hits.size(),
+                    [&](std::size_t b, std::size_t e) {
+                      ++chunks;
+                      if (b % 64 != 0 || (e - b != 64 && e != 1000)) aligned = false;
+                      for (std::size_t i = b; i < e; ++i) ++hits[i];
+                    },
+                    64);
+  EXPECT_EQ(chunks.load(), 16);  // ceil(1000 / 64)
+  EXPECT_TRUE(aligned.load());
+  for (const auto& h : hits) ASSERT_EQ(h.load(), 1);
+}
+
+TEST(ThreadPoolTest, LowestFailingChunkWins) {
+  ThreadPool pool(4);
+  for (int round = 0; round < 50; ++round) {  // whichever thread claimed it
+    try {
+      pool.parallel_for(100, [](std::size_t b, std::size_t) { if (b >= 30) throw std::runtime_error(std::to_string(b)); }, 10);
+      FAIL() << "expected an exception";
+    } catch (const std::runtime_error& e) {
+      EXPECT_STREQ(e.what(), "30");
+    }
+  }
+}
+
+TEST(ThreadPoolTest, StopsWhileWorkersSpinOrSleep) {
+  { ThreadPool idle(8); }  // destroyed before any worker ran a job
+  {
+    ThreadPool pool(8);
+    pool.parallel_for(8, [](std::size_t, std::size_t) {});
+  }  // workers still spinning
+  ThreadPool slept(8);
+  slept.parallel_for(8, [](std::size_t, std::size_t) {});
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));  // past the spin window
 }

@@ -55,6 +55,7 @@ add_library(ksim_core STATIC
   src/preemption.cpp
   src/packing.cpp
   src/thread_pool.cpp
+  src/task_pool.cpp
   src/autoscaler.cpp
   src/kube_mapping.cpp
   src/playground.cpp
