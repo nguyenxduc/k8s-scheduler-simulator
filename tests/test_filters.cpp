@@ -1,3 +1,4 @@
+#include "ksim/framework.hpp"
 #include "ksim/plugins.hpp"
 
 #include <gtest/gtest.h>
@@ -59,7 +60,7 @@ TEST_F(FilterTest, Unschedulable) {
   EXPECT_TRUE(filter_node_unschedulable(state, pod(), n1));
   state.fail_node(n1, 0);
   EXPECT_FALSE(filter_node_unschedulable(state, pod(), n1));
-  EXPECT_FALSE(passes_all_filters(state, pod(), n1));
+  EXPECT_FALSE(default_framework().for_pod(pod()).passes(state, pod(), n1));
 }
 
 TEST_F(FilterTest, NodeSelector) {
@@ -99,8 +100,9 @@ TEST_F(FilterTest, AntiAffinityZone) {
 
 TEST_F(FilterTest, NonResourceFiltersIgnoreResources) {
   Pod& p = pod({999999, 1});
-  EXPECT_TRUE(passes_non_resource_filters(state, p, n0));
-  EXPECT_FALSE(passes_all_filters(state, p, n0));
+  const Framework fw = default_framework();
+  EXPECT_TRUE(fw.for_pod(p).worth_preempting(state, p, n0));
+  EXPECT_FALSE(fw.for_pod(p).passes(state, p, n0));
 }
 
 TEST_F(FilterTest, TolerationWildcards) {

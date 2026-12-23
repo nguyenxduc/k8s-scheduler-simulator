@@ -42,6 +42,7 @@
           <label>Name <input name="name" required autocomplete="off"></label>
           <label>CPU (m) <input name="cpu_m" type="number" min="0" required value="4000"></label>
           <label>Memory (MiB) <input name="mem_mib" type="number" min="0" required value="16384"></label>
+          <label>GPUs <input name="gpu" type="number" min="0" required value="0"></label>
           <label>Price (cents/hour) <input name="price" type="number" min="0" placeholder="unpriced"></label>
           <label class="wide">Labels <input name="labels" placeholder="zone=a, disk=ssd" autocomplete="off"></label>
           <label class="wide">Taints <input name="taints" placeholder="dedicated=gpu" autocomplete="off"></label>
@@ -79,6 +80,7 @@
           <label>LeastAllocated weight <input name="least_allocated" type="number" min="0"></label>
           <label>MostAllocated weight <input name="most_allocated" type="number" min="0"></label>
           <label>BalancedAllocation weight <input name="balanced_allocation" type="number" min="0"></label>
+          <label>NodeAffinity weight <input name="node_affinity" type="number" min="0"></label>
           <label>Name <input name="name" autocomplete="off"></label>
           <div class="wide row"><button type="submit">Apply strategy</button> <span class="note">Running pods stay put; only new decisions use it.</span></div>
         </form>
@@ -106,9 +108,11 @@
           <label>Name <input name="name" required autocomplete="off"></label>
           <label>CPU (m) <input name="cpu_m" type="number" min="0" required value="500"></label>
           <label>Memory (MiB) <input name="mem_mib" type="number" min="0" required value="1024"></label>
+          <label>GPUs <input name="gpu" type="number" min="0" required value="0"></label>
           <label>Priority <input name="priority" type="number" value="0"></label>
           <label class="wide">Labels <input name="labels" placeholder="app=web" autocomplete="off"></label>
           <label class="wide">Node selector <input name="node_selector" placeholder="disk=ssd" autocomplete="off"></label>
+          <label class="wide" title="key:Op or key:Op:v1/v2. Join requirements with &amp; and terms with |. weight@ in front makes a term preferred. Operators: In, NotIn, Exists, DoesNotExist, Gt, Lt">Node affinity <input name="node_affinity" placeholder="zone:In:a/b|80@disk:In:ssd" autocomplete="off"></label>
           <label class="wide">Tolerations <input name="tolerations" placeholder="dedicated=gpu" autocomplete="off"></label>
           <label>Anti-affinity <input name="aa" placeholder="app=web" autocomplete="off"></label>
           <label>Topology <select name="aa_topology"><option value="hostname">hostname</option><option value="zone">zone</option></select></label>

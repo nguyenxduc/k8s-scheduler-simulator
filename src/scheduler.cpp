@@ -1,6 +1,5 @@
 #include "ksim/scheduler.hpp"
 
-#include "ksim/plugins.hpp"
 #include "ksim/preemption.hpp"
 
 #include "ksim/packing.hpp"
@@ -26,18 +25,13 @@ std::int64_t best_fit_left(const ClusterState& state, const Pod& pod, NodeId n) 
 // Every field the filters, scores and preemption read from the incoming pod.
 bool same_scheduling_inputs(const Pod& a, const Pod& b) {
   return a.requests == b.requests && a.priority == b.priority && a.node_selector == b.node_selector &&
-         a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
-}
-
-std::string res_text(Resources r, bool with_gpu) {
-  std::string s = std::to_string(r.cpu_m) + "m CPU / " + std::to_string(r.mem_mib) + "Mi";
-  return with_gpu ? s + " / " + std::to_string(r.gpu) + " GPU" : s;
+         a.node_affinity == b.node_affinity && a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
 }  // namespace
 
 Scheduler::Scheduler(ClusterState& state, StrategyConfig config, NodeSearch& search, ThreadPool* pool)
-    : state_(state), config_(std::move(config)), search_(search), pool_(pool) {}
+    : state_(state), config_(std::move(config)), search_(search), pool_(pool), framework_(default_framework(config_.score_weights)) {}
 
 ScheduleResult Scheduler::schedule_one(PodId pod, SimTime now) {
   const auto start = std::chrono::steady_clock::now();
@@ -105,10 +99,12 @@ ScheduleResult Scheduler::decide(PodId pod_id, SimTime now) {
 }
 
 std::optional<PreemptionPlan> Scheduler::plan_for(const Pod& pod, bool& dp_fallback) const {
-  // PostFilter: only nodes that pass every non-resource filter can be helped by evicting pods.
+  // PostFilter: a node that fails for another reason than resources is not helped by evictions.
+  // shortcut: a node at its pod limit is skipped too, the planners free resources, not pod slots.
+  const Framework::ForPod plugins = framework_.for_pod(pod);
   std::vector<NodeId> candidates;
   for (NodeId n = 0; n < state_.node_count(); ++n) {
-    if (passes_non_resource_filters(state_, pod, n)) candidates.push_back(n);
+    if (state_.columns().pod_slots[n] > 0 && plugins.worth_preempting(state_, pod, n)) candidates.push_back(n);
   }
   return plan_preemption(state_, pod, config_.preemption, config_.dp, candidates, dp_fallback);
 }
@@ -128,6 +124,7 @@ std::size_t Scheduler::sample_limit() const {
 }
 
 std::optional<NodeId> Scheduler::select_scored(const Pod& pod, std::vector<std::pair<NodeId, std::int64_t>>* totals) const {
+  const Framework::ForPod plugins = framework_.for_pod(pod);
   const std::size_t limit = sample_limit();
   std::optional<NodeId> best;
   std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
@@ -139,24 +136,27 @@ std::optional<NodeId> Scheduler::select_scored(const Pod& pod, std::vector<std::
     }
   };
 
-  constexpr std::size_t kParallelThreshold = 64;  // below this, thread hand-off costs more than it saves
+  constexpr std::size_t kParallelThreshold = 64;  // nodes; below this, thread hand-off costs more than it saves
   if (pool_ != nullptr && pool_->size() > 1 && state_.alive_node_count() >= kParallelThreshold) {
-    // Each thread filters and scores a contiguous range of node ids into per-node slots;
-    // then one sequential reduce in id order applies the sampling limit. passes_all_filters
-    // includes the alive and resource checks the node search would prune with, so this
-    // visits the same nodes in the same order as the sequential path: identical answer for
-    // any thread count. The tree walk is skipped here because it is serial, and a parallel
-    // scan of cheap resource checks costs less than walking the tree to every leaf.
+    // Threads claim chunks of node ids and filter and score them into per-node slots; then one
+    // sequential reduce in id order applies the sampling limit. The column check is the one the
+    // node search prunes with, so this considers the same nodes in the same order as the
+    // sequential path: identical answer for any thread count. The tree walk is skipped here
+    // because it is serial, and a parallel scan of the columns costs less than walking the
+    // tree to every leaf.
+    constexpr std::size_t kGrain = 128;  // nodes per chunk
+    const NodeColumns& columns = state_.columns();
     const std::size_t n = state_.node_count();
     std::vector<std::uint8_t> pass(n);
     std::vector<std::int64_t> score(n);
     pool_->parallel_for(n, [&](std::size_t begin, std::size_t end) {
       for (std::size_t i = begin; i < end; ++i) {
         const auto id = static_cast<NodeId>(i);
-        pass[i] = passes_all_filters(state_, pod, id) ? 1 : 0;
-        if (pass[i]) score[i] = weighted_score(state_, pod, id, config_.score_weights);
+        if (!columns.fits(id, pod.requests) || !plugins.passes(state_, pod, id)) continue;
+        pass[i] = 1;
+        score[i] = plugins.score(state_, pod, id);
       }
-    });
+    }, kGrain);
     std::size_t taken = 0;
     for (std::size_t i = 0; i < n && taken < limit; ++i) {
       if (!pass[i]) continue;
@@ -168,17 +168,18 @@ std::optional<NodeId> Scheduler::select_scored(const Pod& pod, std::vector<std::
 
   std::size_t taken = 0;
   search_.for_each_fit(pod.requests, [&](NodeId n) {
-    if (!passes_all_filters(state_, pod, n)) return true;
-    consider(n, weighted_score(state_, pod, n, config_.score_weights));
+    if (!plugins.passes(state_, pod, n)) return true;
+    consider(n, plugins.score(state_, pod, n));
     return ++taken < limit;
   });
   return best;
 }
 
 std::optional<NodeId> Scheduler::select_first_fit(const Pod& pod) const {
+  const Framework::ForPod plugins = framework_.for_pod(pod);
   std::optional<NodeId> found;
   search_.for_each_fit(pod.requests, [&](NodeId n) {
-    if (!passes_all_filters(state_, pod, n)) return true;
+    if (!plugins.passes(state_, pod, n)) return true;
     found = n;
     return false;
   });
@@ -188,10 +189,11 @@ std::optional<NodeId> Scheduler::select_first_fit(const Pod& pod) const {
 std::optional<NodeId> Scheduler::select_best_fit(const Pod& pod) const {
   // Tightest fit: smallest leftover in the dominant (most-left-over) dimension, in permille
   // of the node's size so CPU and memory are comparable.
+  const Framework::ForPod plugins = framework_.for_pod(pod);
   std::optional<NodeId> best;
   std::int64_t best_left = std::numeric_limits<std::int64_t>::max();
   search_.for_each_fit(pod.requests, [&](NodeId n) {
-    if (!passes_all_filters(state_, pod, n)) return true;
+    if (!plugins.passes(state_, pod, n)) return true;
     const std::int64_t left = best_fit_left(state_, pod, n);
     if (left < best_left) {
       best_left = left;
@@ -231,42 +233,21 @@ Explanation Scheduler::explain(PodId pod_id) const {
     if (!node.alive) continue;
     NodeExplanation ne;
     ne.node = n;
-    auto add = [&](const char* plugin, bool ok, std::string reason) {
-      ne.filters.push_back({plugin, ok, ok ? std::string{} : std::move(reason)});
-    };
-    add("NodeUnschedulable", filter_node_unschedulable(state_, pod, n), "node is cordoned");
-
-    add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
-        "needs " + res_text(pod.requests, pod.requests.gpu > 0) + ", free " + res_text(state_.free(n), pod.requests.gpu > 0));
-
-    const auto missing = first_missing_label(state_, pod, n);
-    add("NodeSelector", !missing, missing ? "label " + missing->key + "=" + missing->value + " missing" : "");
-
-    const auto taint = first_untolerated_taint(state_, pod, n);
-    add("TaintToleration", !taint, taint ? "taint " + taint->key + "=" + taint->value + " not tolerated" : "");
-
-    std::string anti_reason;
-    if (pod.anti_affinity) {
-      const AntiAffinity& t = *pod.anti_affinity;
-      anti_reason = "pod with " + t.match.key + "=" + t.match.value + " already in " + t.topology_key + " " +
-                    state_.topology_value(n, t.topology_key);
+    for (const auto& f : framework_.filters()) {
+      const bool ok = !f->applies(pod) || f->passes(state_, pod, n);
+      ne.filters.push_back({std::string(f->name()), ok, ok ? "" : f->reason(state_, pod, n)});
     }
-    add("PodAntiAffinity", filter_pod_anti_affinity(state_, pod, n), anti_reason);
-
     ne.feasible = std::all_of(ne.filters.begin(), ne.filters.end(), [](const FilterResult& f) { return f.passed; });
     if (ne.feasible) {
       ++feasible_seen;
       if (kube_default) {
         ne.scored = feasible_seen <= limit;  // select_scored stops after `limit` feasible nodes, ascending id
         if (ne.scored) {
-          const ScoreWeights& w = config_.score_weights;
-          const struct { const char* name; std::int64_t raw; std::int64_t weight; } rows[] = {
-              {"LeastAllocated", score_least_allocated(state_, pod, n), w.least_allocated},
-              {"MostAllocated", score_most_allocated(state_, pod, n), w.most_allocated},
-              {"BalancedAllocation", score_balanced_allocation(state_, pod, n), w.balanced_allocation}};
-          for (const auto& r : rows) {
-            ne.scores.push_back({r.name, r.raw, r.weight, r.raw * r.weight});
-            ne.total += r.raw * r.weight;
+          for (const auto& [plugin, weight] : framework_.scorers()) {
+            if (!plugin->applies(pod)) continue;
+            const std::int64_t raw = plugin->score(state_, pod, n);
+            ne.scores.push_back({std::string(plugin->name()), raw, weight, raw * weight});
+            ne.total += raw * weight;
           }
         } else {
           ne.sampled_out = true;

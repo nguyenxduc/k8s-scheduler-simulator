@@ -6,7 +6,7 @@ namespace ksim {
 
 bool filter_resources_fit(const ClusterState& state, const Pod& pod, NodeId node) {
   const NodeColumns& c = state.columns();
-  return fits_in(pod.requests, {c.free_cpu[node], c.free_mem[node], c.free_gpu[node]});
+  return c.pod_slots[node] > 0 && fits_in(pod.requests, {c.free_cpu[node], c.free_mem[node], c.free_gpu[node]});
 }
 
 bool filter_node_unschedulable(const ClusterState& state, const Pod&, NodeId node) {
@@ -45,17 +45,6 @@ bool filter_pod_anti_affinity(const ClusterState& state, const Pod& pod, NodeId 
   if (!pod.anti_affinity) return true;
   const AntiAffinity& term = *pod.anti_affinity;
   return state.anti_affinity_count(term.topology_key, state.topology_value(node, term.topology_key), term.match) == 0;
-}
-
-bool passes_non_resource_filters(const ClusterState& state, const Pod& pod, NodeId node) {
-  // Cheapest checks first.
-  return filter_node_unschedulable(state, pod, node) && filter_node_selector(state, pod, node) &&
-         filter_taint_toleration(state, pod, node) && filter_pod_anti_affinity(state, pod, node);
-}
-
-bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node) {
-  return filter_node_unschedulable(state, pod, node) && filter_resources_fit(state, pod, node) &&
-         passes_non_resource_filters(state, pod, node);
 }
 
 namespace {
@@ -105,14 +94,6 @@ std::int64_t score_balanced_allocation(const ClusterState& state, const Pod& pod
   if (!pc || !pm) return 100;
   const std::int64_t diff = *pc > *pm ? *pc - *pm : *pm - *pc;
   return 100 - diff / 2;
-}
-
-std::int64_t weighted_score(const ClusterState& state, const Pod& pod, NodeId node, const ScoreWeights& w) {
-  std::int64_t total = 0;
-  if (w.least_allocated != 0) total += w.least_allocated * score_least_allocated(state, pod, node);
-  if (w.most_allocated != 0) total += w.most_allocated * score_most_allocated(state, pod, node);
-  if (w.balanced_allocation != 0) total += w.balanced_allocation * score_balanced_allocation(state, pod, node);
-  return total;
 }
 
 }  // namespace ksim

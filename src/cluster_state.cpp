@@ -1,6 +1,7 @@
 #include "ksim/cluster_state.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace ksim {
@@ -53,6 +54,7 @@ NodeId ClusterState::add_node(const NodeSpec& spec, SimTime now) {
   node.taints = spec.taints;
   node.schedulable = spec.schedulable;
   node.allow_overcommit = spec.allow_overcommit;
+  node.max_pods = spec.max_pods;
   node.added_ms = now;
   total_allocatable_ += node.allocatable;
   nodes_.push_back(std::move(node));
@@ -70,6 +72,7 @@ void ClusterState::update_node(NodeId id, const NodeSpec& spec) {
   node.taints = spec.taints;
   node.schedulable = spec.schedulable;
   node.allow_overcommit = spec.allow_overcommit;
+  node.max_pods = spec.max_pods;
   if (node.alive) total_allocatable_ += node.allocatable;
   for (PodId p : node.pods) index_pod(pods_[p], id, +1);
   ++node.generation;
@@ -138,6 +141,7 @@ void ClusterState::retire(PodId pod_id) {
   // A retired pod never binds again, so nothing reads these: free them (a long sync retires many).
   pod.labels = Labels{};
   pod.node_selector = Labels{};
+  pod.node_affinity = NodeAffinity{};
   pod.tolerations = std::vector<KeyValue>{};
   pod.anti_affinity.reset();
 }
@@ -210,7 +214,7 @@ void ClusterState::changed(NodeId node_id) {
   NodeColumns& c = columns_;
   if (node_id >= c.available.size()) {
     const std::size_t n = nodes_.size();
-    for (auto* column : {&c.free_cpu, &c.free_mem, &c.free_gpu, &c.cap_cpu, &c.cap_mem}) column->resize(n);
+    for (auto* column : {&c.free_cpu, &c.free_mem, &c.free_gpu, &c.cap_cpu, &c.cap_mem, &c.pod_slots}) column->resize(n);
     c.available.resize(n);
     c.tainted.resize(n);
   }
@@ -221,6 +225,8 @@ void ClusterState::changed(NodeId node_id) {
   c.free_gpu[node_id] = free.gpu;
   c.cap_cpu[node_id] = node.allocatable.cpu_m;
   c.cap_mem[node_id] = node.allocatable.mem_mib;
+  c.pod_slots[node_id] = node.max_pods == 0 ? std::numeric_limits<std::int64_t>::max()
+                                            : node.max_pods - static_cast<std::int64_t>(node.pods.size());
   c.available[node_id] = node.alive && node.schedulable ? 1 : 0;
   c.tainted[node_id] = node.taints.empty() ? 0 : 1;
   if (listener_) listener_(node_id);
@@ -231,7 +237,8 @@ std::optional<std::string> ClusterState::check_invariants() const {
     const NodeId n = node.id;
     if (node.allocatable - node.allocated != Resources{columns_.free_cpu[n], columns_.free_mem[n], columns_.free_gpu[n]} ||
         node.allocatable.cpu_m != columns_.cap_cpu[n] || node.allocatable.mem_mib != columns_.cap_mem[n] ||
-        (node.alive && node.schedulable) != (columns_.available[n] != 0) || node.taints.empty() != (columns_.tainted[n] == 0)) {
+        (node.alive && node.schedulable) != (columns_.available[n] != 0) || node.taints.empty() != (columns_.tainted[n] == 0) ||
+        (node.max_pods != 0 && node.max_pods - static_cast<std::int64_t>(node.pods.size()) != columns_.pod_slots[n])) {
       return "node " + node.name + " does not match its columns";
     }
     if (!node.alive) {

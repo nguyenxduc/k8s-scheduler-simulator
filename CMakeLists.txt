@@ -56,6 +56,8 @@ add_library(ksim_core STATIC
   src/packing.cpp
   src/thread_pool.cpp
   src/task_pool.cpp
+  src/framework.cpp
+  src/node_affinity.cpp
   src/autoscaler.cpp
   src/kube_mapping.cpp
   src/playground.cpp

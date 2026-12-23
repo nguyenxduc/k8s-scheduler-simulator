@@ -3,6 +3,7 @@
 #include "ksim/cluster_state.hpp"
 #include "ksim/config.hpp"
 #include "ksim/explain.hpp"
+#include "ksim/framework.hpp"
 #include "ksim/node_search.hpp"
 
 #include <chrono>
@@ -35,6 +36,10 @@ class Scheduler {
  public:
   Scheduler(ClusterState& state, StrategyConfig config, NodeSearch& search, ThreadPool* pool = nullptr);
 
+  // Starts as default_framework(); add your own plugins before the first decision.
+  Framework& framework() { return framework_; }
+  const Framework& framework() const { return framework_; }
+
   ScheduleResult schedule_one(PodId pod, SimTime now);  // binds on success
   // Result i belongs to input pod i.
   std::vector<ScheduleResult> schedule_batch(std::span<const PodId> pods, SimTime now);
@@ -64,6 +69,7 @@ class Scheduler {
   StrategyConfig config_;
   NodeSearch& search_;
   ThreadPool* pool_;
+  Framework framework_;
   std::function<void(std::chrono::nanoseconds)> observer_;
 };
 

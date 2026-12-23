@@ -131,7 +131,7 @@ TEST(ExplainTest, TableConsistentWithChoice) {
       std::optional<NodeId> best;
       std::int64_t best_total = 0;
       for (const NodeExplanation& n : ex.nodes) {
-        ASSERT_EQ(n.filters.size(), 5u);
+        ASSERT_EQ(n.filters.size(), 6u);
         for (const FilterResult& f : n.filters) EXPECT_EQ(f.passed, f.reason.empty()) << f.plugin;
         if (!n.feasible) {
           const bool failed_with_reason = std::any_of(n.filters.begin(), n.filters.end(), [](const FilterResult& f) {
@@ -236,17 +236,19 @@ TEST(ExplainTest, FilterReasonsAreSpecific) {
   Pod p;
   p.requests = {2000, 2048};
   p.node_selector = {{"disk", "ssd"}};
+  p.node_affinity = parse_node_affinity("zone:In:a/b", "");
   const Explanation ex = w.sched->explain(w.state->add_pod(p));
   ASSERT_EQ(ex.nodes.size(), 1u);
   const auto& f = ex.nodes[0].filters;
-  const std::vector<std::string> order{"NodeUnschedulable", "NodeResourcesFit", "NodeSelector", "TaintToleration",
-                                       "PodAntiAffinity"};
+  const std::vector<std::string> order{"NodeUnschedulable", "NodeResourcesFit", "NodeSelector", "NodeAffinity",
+                                       "TaintToleration", "PodAntiAffinity"};
   ASSERT_EQ(f.size(), order.size());
   for (std::size_t i = 0; i < order.size(); ++i) EXPECT_EQ(f[i].plugin, order[i]);
   EXPECT_EQ(f[0].reason, "node is cordoned");
   EXPECT_EQ(f[1].reason, "needs 2000m CPU / 2048Mi, free 1000m CPU / 1024Mi");
   EXPECT_EQ(f[2].reason, "label disk=ssd missing");
-  EXPECT_EQ(f[3].reason, "taint dedicated=gpu not tolerated");
-  EXPECT_TRUE(f[4].passed);
+  EXPECT_EQ(f[3].reason, "no required term matches: zone:In:a/b");
+  EXPECT_EQ(f[4].reason, "taint dedicated=gpu not tolerated");
+  EXPECT_TRUE(f[5].passed);
   EXPECT_FALSE(ex.chosen);
 }

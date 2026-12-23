@@ -181,7 +181,7 @@ TEST(ServerTest, AddScheduleExplainHistory) {
   EXPECT_EQ(ex["chosen_name"], "n-big");
   ASSERT_EQ(ex["nodes"].size(), 27u);
   for (const json& n : ex["nodes"]) {
-    EXPECT_EQ(n["filters"].size(), 5u);
+    EXPECT_EQ(n["filters"].size(), 6u);
     EXPECT_TRUE(n["name"].is_string());
     EXPECT_TRUE(n.contains("feasible") && n.contains("scored") && n.contains("total") && n.contains("placement_note"));
   }

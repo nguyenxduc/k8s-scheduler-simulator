@@ -155,6 +155,7 @@ Pod pod_spec(const json& b) {
   if (const json* f = field(b, "priority")) pod.priority = static_cast<std::int32_t>(as_int(*f, "priority", INT32_MIN, INT32_MAX));
   if (const json* f = field(b, "labels")) pod.labels = as_labels(*f, "labels");
   if (const json* f = field(b, "node_selector")) pod.node_selector = as_labels(*f, "node_selector");
+  if (const json* f = field(b, "node_affinity")) pod.node_affinity = parse_node_affinity(as_string(*f, "node_affinity"), "");
   if (const json* f = field(b, "tolerations")) pod.tolerations = as_kv_list(*f, "tolerations");
   if (const json* f = field(b, "anti_affinity"); f && !f->is_null()) {
     pod.anti_affinity = AntiAffinity{as_string(required(*f, "topology", "anti_affinity"), "anti_affinity.topology"),

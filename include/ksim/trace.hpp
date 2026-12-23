@@ -22,6 +22,8 @@ struct NodeEvent {
 // Trace CSV, header:
 //   arrival_ms,duration_ms,cpu_m,mem_mib,priority,labels,node_selector,tolerations,anti_affinity
 // Maps and lists use "k=v;k=v"; anti_affinity is "<hostname|zone>|k=v"; empty means none.
+// Two more columns may follow, always together: gpu,node_affinity (see parse_node_affinity). The
+// writer adds them only when some pod uses one.
 // Throws InputError("<source>:<line>: <reason>") on any malformed row.
 std::vector<Pod> read_trace_csv(std::istream& in, std::string_view source_name);
 void write_trace_csv(std::ostream& out, std::span<const Pod> pods);

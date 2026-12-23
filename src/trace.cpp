@@ -1,5 +1,6 @@
 #include "ksim/trace.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <istream>
@@ -11,6 +12,7 @@ namespace {
 
 constexpr std::string_view kTraceHeader =
     "arrival_ms,duration_ms,cpu_m,mem_mib,priority,labels,node_selector,tolerations,anti_affinity";
+constexpr std::string_view kExtraColumns = ",gpu,node_affinity";  // optional, always together
 constexpr std::string_view kNodeEventsHeader = "time_ms,action,target";
 constexpr std::int64_t kMaxPriority = 1'000'000;
 
@@ -96,13 +98,17 @@ std::ifstream open(const std::filesystem::path& path) {
 std::vector<Pod> read_trace_csv(std::istream& in, std::string_view source_name) {
   LineReader reader(in, source_name);
   std::string line;
-  if (!reader.next(line) || line != kTraceHeader) reader.fail("expected header '" + std::string(kTraceHeader) + "'");
+  const std::string extended = std::string(kTraceHeader) + std::string(kExtraColumns);
+  if (!reader.next(line) || (line != kTraceHeader && line != extended)) {
+    reader.fail("expected header '" + std::string(kTraceHeader) + "', optionally followed by '" + std::string(kExtraColumns) + "'");
+  }
+  const std::size_t columns = line == extended ? 11 : 9;
 
   std::vector<Pod> pods;
   while (reader.next(line)) {
     if (line.empty()) continue;
     const auto f = split(line, ',');
-    if (f.size() != 9) reader.fail("expected 9 columns, got " + std::to_string(f.size()));
+    if (f.size() != columns) reader.fail("expected " + std::to_string(columns) + " columns, got " + std::to_string(f.size()));
     Pod pod;
     pod.arrival_ms = parse_int(f[0], "arrival_ms", reader);
     pod.duration_ms = parse_int(f[1], "duration_ms", reader);
@@ -130,13 +136,19 @@ std::vector<Pod> read_trace_csv(std::istream& in, std::string_view source_name) 
       if (topology != "hostname" && topology != "zone") reader.fail("anti_affinity topology must be hostname or zone");
       pod.anti_affinity = AntiAffinity{std::string(topology), parse_key_value(f[8].substr(bar + 1), reader.where())};
     }
+    if (columns == 11) {
+      if (!f[9].empty()) pod.requests.gpu = parse_int(f[9], "gpu", reader);
+      if (pod.requests.gpu < 0 || pod.requests.gpu > kMaxResource) reader.fail("gpu must be 0 to " + std::to_string(kMaxResource));
+      pod.node_affinity = parse_node_affinity(f[10], reader.where());
+    }
     pods.push_back(std::move(pod));
   }
   return pods;
 }
 
 void write_trace_csv(std::ostream& out, std::span<const Pod> pods) {
-  out << kTraceHeader << '\n';
+  const bool extra = std::any_of(pods.begin(), pods.end(), [](const Pod& p) { return p.requests.gpu != 0 || !p.node_affinity.empty(); });
+  out << kTraceHeader << (extra ? kExtraColumns : "") << '\n';
   for (const Pod& p : pods) {
     out << p.arrival_ms << ',' << p.duration_ms << ',' << p.requests.cpu_m << ',' << p.requests.mem_mib << ','
         << p.priority << ',';
@@ -150,6 +162,7 @@ void write_trace_csv(std::ostream& out, std::span<const Pod> pods) {
       out << p.anti_affinity->topology_key << '|' << p.anti_affinity->match.key << '='
           << p.anti_affinity->match.value;
     }
+    if (extra) out << ',' << p.requests.gpu << ',' << format_node_affinity(p.node_affinity);
     out << '\n';
   }
 }

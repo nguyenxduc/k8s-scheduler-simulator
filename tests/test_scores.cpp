@@ -1,3 +1,4 @@
+#include "ksim/framework.hpp"
 #include "ksim/plugins.hpp"
 
 #include <gtest/gtest.h>
@@ -41,8 +42,8 @@ TEST(ScoreTest, UnbalancedNode) {
   EXPECT_EQ(score_least_allocated(state, incoming, n), 50);
   EXPECT_EQ(score_most_allocated(state, incoming, n), 50);
   EXPECT_EQ(score_balanced_allocation(state, incoming, n), 75);
-  EXPECT_EQ(weighted_score(state, incoming, n, ScoreWeights{1, 0, 1}), 125);
-  EXPECT_EQ(weighted_score(state, incoming, n, ScoreWeights{0, 2, 0}), 100);
+  EXPECT_EQ(default_framework({1, 0, 1}).for_pod(incoming).score(state, incoming, n), 125);
+  EXPECT_EQ(default_framework({0, 2, 0}).for_pod(incoming).score(state, incoming, n), 100);
 }
 
 // kube-scheduler skips a resource the node has none of (allocatable 0) when scoring, and a

@@ -70,18 +70,15 @@ DpVictims victims_dp(const ClusterState& state, const Pod& preemptor, NodeId nod
   // around int64 and size the tables smaller than the loops below index.
   const auto n = static_cast<std::int64_t>(items.size());
   if (need_c >= dp.max_cells || need_m >= dp.max_cells || need_g >= dp.max_cells) return {std::nullopt, true};
-  const std::int64_t depth = need_g + 1;
-  if (need_m + 1 > dp.max_cells / depth) return {std::nullopt, true};
-  const std::int64_t width = (need_m + 1) * depth;
+  const std::int64_t width = need_m + 1;
   if (need_c + 1 > dp.max_cells / width) return {std::nullopt, true};
-  const std::int64_t cells = (need_c + 1) * width;  // <= max_cells
-  const auto at = [&](std::int64_t c, std::int64_t m, std::int64_t g) {
-    return std::max<std::int64_t>(0, c) * width + std::max<std::int64_t>(0, m) * depth + std::max<std::int64_t>(0, g);
-  };
+  const std::int64_t plane = (need_c + 1) * width;  // <= max_cells
+  if (need_g + 1 > dp.max_cells / plane) return {std::nullopt, true};
+  const std::int64_t cells = (need_g + 1) * plane;
   if (n > dp.max_cells / cells) return {std::nullopt, true};
 
   constexpr std::int64_t kInf = std::numeric_limits<std::int64_t>::max() / 4;
-  // dp[c][m][g] = minimum cost to free at least c CPU units, m memory units and g GPUs with the
+  // dp[g][c][m] = minimum cost to free at least g GPUs, c CPU units and m memory units with the
   // items seen so far (g has one value for a pod that needs no GPU: then it is a 2-D knapsack). Two rolling layers for cost, plus one bit per item per cell so the chosen
   // set can be reconstructed.
   std::vector<std::int64_t> prev(static_cast<std::size_t>(cells), kInf), cur(prev.size());
@@ -95,12 +92,14 @@ DpVictims victims_dp(const ClusterState& state, const Pod& preemptor, NodeId nod
     fm[static_cast<std::size_t>(i)] = v.requests.mem_mib / dp.preempt_mem_unit_mib;  // rounds down
     fg[static_cast<std::size_t>(i)] = v.requests.gpu;
     const std::int64_t cost = victim_cost(v);
-    for (std::int64_t c = 0; c <= need_c; ++c) {
-      for (std::int64_t m = 0; m <= need_m; ++m) {
-        for (std::int64_t g = 0; g <= need_g; ++g) {
-          const std::int64_t here = at(c, m, g);
-          const std::int64_t from = at(c - fc[static_cast<std::size_t>(i)], m - fm[static_cast<std::size_t>(i)],
-                                       g - fg[static_cast<std::size_t>(i)]);
+    for (std::int64_t g = 0; g <= need_g; ++g) {
+      const std::int64_t from_g = std::max<std::int64_t>(0, g - fg[static_cast<std::size_t>(i)]) * plane;
+      for (std::int64_t c = 0; c <= need_c; ++c) {
+        for (std::int64_t m = 0; m <= need_m; ++m) {
+          const std::int64_t here = g * plane + c * width + m;
+          const std::int64_t from =
+              from_g + std::max<std::int64_t>(0, c - fc[static_cast<std::size_t>(i)]) * width +
+              std::max<std::int64_t>(0, m - fm[static_cast<std::size_t>(i)]);
           const std::int64_t with = prev[static_cast<std::size_t>(from)] + cost;
           if (with < prev[static_cast<std::size_t>(here)]) {
             cur[static_cast<std::size_t>(here)] = with;
@@ -119,7 +118,7 @@ DpVictims victims_dp(const ClusterState& state, const Pod& preemptor, NodeId nod
   std::vector<PodId> victims;
   std::int64_t c = need_c, m = need_m, g = need_g;
   for (std::int64_t i = n - 1; i >= 0; --i) {
-    if (take[static_cast<std::size_t>(i * cells + at(c, m, g))]) {
+    if (take[static_cast<std::size_t>(i * cells + g * plane + c * width + m)]) {
       victims.push_back(items[static_cast<std::size_t>(i)]);
       c = std::max<std::int64_t>(0, c - fc[static_cast<std::size_t>(i)]);
       m = std::max<std::int64_t>(0, m - fm[static_cast<std::size_t>(i)]);

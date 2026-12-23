@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ksim/node_affinity.hpp"
 #include "ksim/types.hpp"
 
 #include <optional>
@@ -29,6 +30,7 @@ struct Pod {
   SimTime duration_ms = 0;
   Labels labels;
   Labels node_selector;
+  NodeAffinity node_affinity;
   std::vector<KeyValue> tolerations;
   std::optional<AntiAffinity> anti_affinity;
   bool evictable = true;  // false: preemption never picks it as a victim
@@ -61,6 +63,7 @@ struct NodeSpec {
   std::vector<KeyValue> taints{};
   bool schedulable = true;
   bool allow_overcommit = false;
+  std::int64_t max_pods = 0;  // the kubelet's pod limit; 0 = no limit
 };
 
 struct Node {
@@ -74,6 +77,7 @@ struct Node {
   bool alive = true;
   bool schedulable = true;
   bool allow_overcommit = false;  // live nodes may hold more than allocatable (forced binds)
+  std::int64_t max_pods = 0;      // 0 = no limit
   std::vector<PodId> pods;
   SimTime added_ms = 0;
   SimTime removed_ms = -1;

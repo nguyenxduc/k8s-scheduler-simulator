@@ -168,8 +168,9 @@ bool Simulator::autoscale(SimTime now) {
     const Pod& pod = state_.pod(p);
     // A pod in backoff may already fit where churn freed room; do not buy for it.
     // shortcut: scans every node per waiting pod; fine at autoscaler fleet sizes (hundreds).
+    const Framework::ForPod plugins = scheduler_->framework().for_pod(pod);
     bool fits_now = false;
-    for (NodeId n = 0; n < state_.node_count() && !fits_now; ++n) fits_now = passes_all_filters(state_, pod, n);
+    for (NodeId n = 0; n < state_.node_count() && !fits_now; ++n) fits_now = plugins.passes(state_, pod, n);
     if (fits_now) continue;
     std::vector<std::uint32_t> hosts;
     for (std::uint32_t t = 0; t < types.size(); ++t) {

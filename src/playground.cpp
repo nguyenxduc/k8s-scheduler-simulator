@@ -61,7 +61,8 @@ json strategy_json(const StrategyConfig& s) {
           {"score_weights",
            {{"least_allocated", s.score_weights.least_allocated},
             {"most_allocated", s.score_weights.most_allocated},
-            {"balanced_allocation", s.score_weights.balanced_allocation}}},
+            {"balanced_allocation", s.score_weights.balanced_allocation},
+            {"node_affinity", s.score_weights.node_affinity}}},
           {"preemption", s.preemption},
           {"autoscaler", s.autoscaler},
           {"dp",
@@ -79,6 +80,7 @@ json strategy_json(const StrategyConfig& s) {
 json node_common_json(const Node& n, const std::optional<std::int64_t>& price) {
   return {{"name", n.name},
           {"allocatable", resources_json(n.allocatable)},
+          {"max_pods", n.max_pods},
           {"labels", n.labels},
           {"taints", kv_list_json(n.taints)},
           {"schedulable", n.schedulable},
@@ -95,6 +97,7 @@ json pod_common_json(const Pod& p, const std::string& name, const ClusterState& 
           {"priority", p.priority},
           {"labels", p.labels},
           {"node_selector", p.node_selector},
+          {"node_affinity", format_node_affinity(p.node_affinity)},
           {"tolerations", kv_list_json(p.tolerations)},
           {"anti_affinity", aff},
           {"evictable", p.evictable},
@@ -168,6 +171,7 @@ NodeIn parse_node(const json& j) {
   n.spec.labels = as_labels(member(j, "labels", where), where + ".labels");
   n.spec.taints = as_kv_list(member(j, "taints", where), where + ".taints");
   n.spec.schedulable = as_bool(member(j, "schedulable", where), where + ".schedulable");
+  if (const auto m = j.find("max_pods"); m != j.end()) n.spec.max_pods = as_int(*m, where + ".max_pods", 0, kMaxResource);
   const json& price = member(j, "hourly_cost_cents", where);
   if (!price.is_null()) n.price = as_int(price, where + ".hourly_cost_cents", 0, kMaxResource);
   return n;
@@ -181,6 +185,9 @@ PodIn parse_pod(const json& j) {
   p.pod.priority = static_cast<std::int32_t>(as_int(member(j, "priority", where), where + ".priority", INT32_MIN, INT32_MAX));
   p.pod.labels = as_labels(member(j, "labels", where), where + ".labels");
   p.pod.node_selector = as_labels(member(j, "node_selector", where), where + ".node_selector");
+  if (const auto a = j.find("node_affinity"); a != j.end()) {  // absent in older snapshots
+    p.pod.node_affinity = parse_node_affinity(as_string(*a, where + ".node_affinity"), where + ": ");
+  }
   p.pod.tolerations = as_kv_list(member(j, "tolerations", where), where + ".tolerations");
   p.pod.evictable = as_bool(member(j, "evictable", where), where + ".evictable");
   const json& aff = member(j, "anti_affinity", where);
@@ -198,12 +205,13 @@ PodIn parse_pod(const json& j) {
 // Fields a live pod update can change that matter to scheduling.
 bool same_spec(const Pod& a, const Pod& b) {
   return a.requests == b.requests && a.priority == b.priority && a.labels == b.labels && a.node_selector == b.node_selector &&
-         a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
+         a.node_affinity == b.node_affinity && a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
 // Node fields a live node update can change.
 bool same_node(const Node& n, const NodeSpec& s) {
-  return n.allocatable == s.allocatable && n.labels == s.labels && n.taints == s.taints && n.schedulable == s.schedulable;
+  return n.allocatable == s.allocatable && n.labels == s.labels && n.taints == s.taints && n.schedulable == s.schedulable &&
+         n.max_pods == s.max_pods;
 }
 
 // Total for `node` in an ascending (node, total) list, if it was scored.

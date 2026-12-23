@@ -18,6 +18,7 @@ namespace ksim {
 struct NodeColumns {
   std::vector<std::int64_t> free_cpu, free_mem, free_gpu;
   std::vector<std::int64_t> cap_cpu, cap_mem;  // allocatable
+  std::vector<std::int64_t> pod_slots;         // pods the node may still take; INT64_MAX without a limit
   std::vector<std::uint8_t> available;         // alive and schedulable
   std::vector<std::uint8_t> tainted;           // has at least one taint
 
@@ -38,7 +39,7 @@ class ClusterState {
   // A node with exactly this name and shape; type_index = kNoNodeType. Throws
   // std::invalid_argument if an alive node already has the name.
   NodeId add_node(const NodeSpec& spec, SimTime now);
-  // Replaces allocatable, labels, taints, schedulable and allow_overcommit.
+  // Replaces everything but the name.
   void update_node(NodeId id, const NodeSpec& spec);
   // Assigns id = index (overwrites pod.id).
   PodId add_pod(Pod pod);
@@ -48,7 +49,7 @@ class ClusterState {
   void bind(PodId pod, NodeId node, SimTime now, bool force = false);
   void unbind(PodId pod);  // Running -> Pending, generation++
   void finish(PodId pod);  // Running -> Succeeded
-  void retire(PodId pod);  // Pending or Running -> Succeeded; frees labels, selector, tolerations, anti-affinity
+  void retire(PodId pod);  // Pending or Running -> Succeeded; frees labels and constraints
   // Unbinds every pod on the node (ascending id) and marks it dead. Returns those pods.
   std::vector<PodId> fail_node(NodeId node, SimTime now);
   // Throws std::logic_error unless the node is alive and empty.

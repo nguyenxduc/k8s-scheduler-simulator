@@ -6,8 +6,9 @@
 
 namespace ksim {
 
-// Filter plugins, as in kube-scheduler's framework: each one can veto a node.
+// What the built-in plugins compute; framework.hpp wires them into the scheduling cycle.
 
+// CPU, memory, GPUs and the node's pod limit.
 bool filter_resources_fit(const ClusterState& state, const Pod& pod, NodeId node);
 // Node must be alive and schedulable.
 bool filter_node_unschedulable(const ClusterState& state, const Pod& pod, NodeId node);
@@ -25,17 +26,14 @@ std::optional<KeyValue> first_missing_label(const ClusterState& state, const Pod
 // First node taint that no pod toleration matches.
 std::optional<KeyValue> first_untolerated_taint(const ClusterState& state, const Pod& pod, NodeId node);
 
-// Every filter except ResourcesFit: the nodes where preemption could help.
-bool passes_non_resource_filters(const ClusterState& state, const Pod& pod, NodeId node);
-bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node);
-
-// Score plugins: 0..100 each, computed on the node as it would be after placing the pod.
+// Scores: 0..100 each, computed on the node as it would be after placing the pod.
 // Integer math throughout, like kube-scheduler, so scores never depend on float rounding.
 
 struct ScoreWeights {
   std::int64_t least_allocated = 1;
   std::int64_t most_allocated = 0;
   std::int64_t balanced_allocation = 1;
+  std::int64_t node_affinity = 2;  // preferred terms; kube-scheduler's default weight
 };
 
 // Prefers emptier nodes: spreads load (kube-scheduler's default).
@@ -45,6 +43,5 @@ std::int64_t score_most_allocated(const ClusterState& state, const Pod& pod, Nod
 // Prefers nodes whose CPU and memory usage stay similar, avoiding stranded capacity
 // (e.g. CPU full while memory sits idle).
 std::int64_t score_balanced_allocation(const ClusterState& state, const Pod& pod, NodeId node);
-std::int64_t weighted_score(const ClusterState& state, const Pod& pod, NodeId node, const ScoreWeights& weights);
 
 }  // namespace ksim

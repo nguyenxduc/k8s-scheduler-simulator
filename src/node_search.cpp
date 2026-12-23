@@ -1,6 +1,5 @@
 #include "ksim/node_search.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -49,6 +48,8 @@ class SegTreeSearch final : public NodeSearch {
   }
 
  private:
+  static constexpr Resources kNone{-1, -1, -1};  // dead or not yet created: never matches
+
   static std::size_t capacity_for(std::size_t n) {
     std::size_t cap = 1;
     while (cap < n) cap *= 2;
@@ -57,42 +58,33 @@ class SegTreeSearch final : public NodeSearch {
 
   void rebuild(std::size_t capacity) {
     capacity_ = capacity;
-    cpu_.assign(2 * capacity_, -1);
-    mem_.assign(2 * capacity_, -1);
-    gpu_.assign(2 * capacity_, -1);
+    max_.assign(2 * capacity_, kNone);
     for (NodeId n = 0; n < state_.node_count(); ++n) set_leaf(capacity_ + n, n);
     for (std::size_t i = capacity_ - 1; i >= 1; --i) pull(i);
   }
 
   void set_leaf(std::size_t i, NodeId node) {
     if (node < state_.node_count() && state_.columns().available[node] != 0) {
-      const Resources f = state_.free(node);
-      cpu_[i] = f.cpu_m;
-      mem_[i] = f.mem_mib;
-      gpu_[i] = f.gpu;
+      max_[i] = state_.free(node);
     } else {
-      cpu_[i] = mem_[i] = gpu_[i] = -1;  // dead or not yet created: never matches
+      max_[i] = kNone;
     }
   }
 
   void pull(std::size_t i) {
-    cpu_[i] = std::max(cpu_[2 * i], cpu_[2 * i + 1]);
-    mem_[i] = std::max(mem_[2 * i], mem_[2 * i + 1]);
-    gpu_[i] = std::max(gpu_[2 * i], gpu_[2 * i + 1]);
+    max_[i] = max_each(max_[2 * i], max_[2 * i + 1]);
   }
 
   // Returns false when the visitor asked to stop.
   bool descend(std::size_t i, Resources req, const std::function<bool(NodeId)>& visit) const {
-    if (cpu_[i] < req.cpu_m || mem_[i] < req.mem_mib || gpu_[i] < req.gpu) return true;  // prune
+    if (!fits_in(req, max_[i])) return true;  // prune
     if (i >= capacity_) return visit(static_cast<NodeId>(i - capacity_));  // leaf: every dimension checked above
     return descend(2 * i, req, visit) && descend(2 * i + 1, req, visit);
   }
 
   const ClusterState& state_;
   std::size_t capacity_ = 1;
-  std::vector<std::int64_t> cpu_;
-  std::vector<std::int64_t> mem_;
-  std::vector<std::int64_t> gpu_;
+  std::vector<Resources> max_;  // one struct per tree node: a visit reads every field
 };
 
 }  // namespace

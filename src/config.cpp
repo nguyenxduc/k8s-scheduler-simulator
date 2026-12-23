@@ -164,14 +164,16 @@ StrategyConfig parse_strategy_config(std::string_view text, std::string_view sou
   if (s.sample_percent < 1 || s.sample_percent > 100) fail(source, "field 'sample_percent' must be 1..100");
 
   const json w = object_or_empty(j, "score_weights", source);
-  reject_unknown_keys(w, {"least_allocated", "most_allocated", "balanced_allocation"}, "score_weights.", source);
+  reject_unknown_keys(w, {"least_allocated", "most_allocated", "balanced_allocation", "node_affinity"}, "score_weights.", source);
   s.score_weights.least_allocated = get_or<std::int64_t>(w, "least_allocated", s.score_weights.least_allocated, source);
   s.score_weights.most_allocated = get_or<std::int64_t>(w, "most_allocated", s.score_weights.most_allocated, source);
   s.score_weights.balanced_allocation =
       get_or<std::int64_t>(w, "balanced_allocation", s.score_weights.balanced_allocation, source);
+  s.score_weights.node_affinity = get_or<std::int64_t>(w, "node_affinity", s.score_weights.node_affinity, source);
   for (const auto& [name, weight] : {std::pair{"least_allocated", s.score_weights.least_allocated},
                                      std::pair{"most_allocated", s.score_weights.most_allocated},
-                                     std::pair{"balanced_allocation", s.score_weights.balanced_allocation}}) {
+                                     std::pair{"balanced_allocation", s.score_weights.balanced_allocation},
+                                     std::pair{"node_affinity", s.score_weights.node_affinity}}) {
     if (weight < 0) fail(source, std::string("field '") + name + "' must not be negative");
     require_at_most(weight, kMaxCount, name, source);
   }

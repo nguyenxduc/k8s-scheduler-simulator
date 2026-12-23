@@ -3,8 +3,6 @@
 "use strict";
 
 const ROW_CAP = 300;  // shortcut: lists show the first 300 matches; filter to narrow. Virtualize if live clusters need more.
-const FILTERS = ["NodeUnschedulable", "NodeResourcesFit", "NodeSelector", "TaintToleration", "PodAntiAffinity"];
-const SCORES = ["LeastAllocated", "MostAllocated", "BalancedAllocation"];
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,7 +41,7 @@ function intField(form, name, what) {
 
 const fmtLabels = (obj) => Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join(", ");
 const fmtKV = (list) => (list || []).map((t) => `${t.key}=${t.value}`).join(", ");
-const fmtRes = (r) => `${r.cpu_m}m / ${r.mem_mib}Mi`;
+const fmtRes = (r) => `${r.cpu_m}m / ${r.mem_mib}Mi${r.gpu ? ` / ${r.gpu} GPU` : ""}`;
 const badge = (text, kind, title) => el("span", { className: "badge " + kind, title }, text);
 const originBadge = (o) => badge(o, o, o === "live" ? "From the real cluster; read-only" : "Made here; editable");
 
@@ -70,11 +68,11 @@ const priceDrafts = new Map();  // node name -> text typed but not saved yet
 function bar(kind, used, total) {
   const pct = total > 0 ? Math.min(100, (used / total) * 100) : (used > 0 ? 100 : 0);
   const over = used > total;
-  const unit = kind === "cpu" ? "m" : "Mi";
+  const unit = { cpu: "m", mem: "Mi", gpu: "" }[kind];
   return el("div", null,
-    el("div", { className: `bar ${kind}${over ? " over" : ""}`, role: "img", "aria-label": `${kind === "cpu" ? "CPU" : "Memory"} ${used} of ${total}${unit}` },
+    el("div", { className: `bar ${kind}${over ? " over" : ""}`, role: "img", "aria-label": `${{ cpu: "CPU", mem: "Memory", gpu: "GPU" }[kind]} ${used} of ${total}${unit}` },
       el("span", { style: `width:${pct.toFixed(1)}%` })),
-    el("div", { className: "bartext" }, `${used} / ${total}${unit}`));
+    el("div", { className: "bartext" }, `${used} / ${total}${unit}${kind === "gpu" ? " GPU" : ""}`));
 }
 
 function renderNodes(s) {
@@ -87,7 +85,7 @@ function renderNodes(s) {
   const msg = $("msg-nodes");
 
   const rows = match.slice(0, ROW_CAP).map((n) => {
-    const over = n.allocated.cpu_m > n.allocatable.cpu_m || n.allocated.mem_mib > n.allocatable.mem_mib;
+    const over = n.allocated.cpu_m > n.allocatable.cpu_m || n.allocated.mem_mib > n.allocatable.mem_mib || n.allocated.gpu > n.allocatable.gpu;
     const draft = priceDrafts.has(n.name) ? priceDrafts.get(n.name) : (n.hourly_cost_cents === null ? "" : String(n.hourly_cost_cents));
     const priceInput = el("input", {
       // text, not number: number inputs expose no caret position, and keepFocus must restore it
@@ -108,7 +106,8 @@ function renderNodes(s) {
         n.schedulable ? null : badge("cordoned", "warn", "spec.unschedulable: no new pods"),
         over ? badge("over-committed", "bad", "Real bindings exceed allocatable; every new pod fails NodeResourcesFit here") : null),
       el("td", null, bar("cpu", n.allocated.cpu_m, n.allocatable.cpu_m)),
-      el("td", null, bar("mem", n.allocated.mem_mib, n.allocatable.mem_mib)),
+      el("td", null, bar("mem", n.allocated.mem_mib, n.allocatable.mem_mib),
+        n.allocatable.gpu ? bar("gpu", n.allocated.gpu, n.allocatable.gpu) : null),
       el("td", { className: "num" }, podsOn.get(n.name) || 0),
       el("td", { className: "tags" },
         n.labels && Object.keys(n.labels).length ? el("div", null, "labels: " + fmtLabels(n.labels)) : null,
@@ -189,7 +188,10 @@ function renderExplanation(box, ex, title) {
       el("ul", null, p.victims.map((v) => el("li", null, v.name ?? `pod #${v.id} (gone)`))));
   }
 
-  const anyScores = ex.nodes.some((n) => n.scores.length);
+  // Columns come from the answer itself, so a new plugin shows up without a change here.
+  const FILTERS = ex.nodes.length ? ex.nodes[0].filters.map((f) => f.plugin) : [];
+  const SCORES = (ex.nodes.find((n) => n.scores.length)?.scores || []).map((s) => s.plugin);
+  const anyScores = SCORES.length > 0;
   const note = anyScores
     ? "Score plugins already return 0–100, so there is no separate normalize step: weighted = raw × weight; total = sum of weighted."
     : !ex.nodes.some((n) => n.feasible)
@@ -266,7 +268,7 @@ function renderStrategy(s) {
   const st = s.strategy;
   for (const f of ["placement", "search", "sample_percent", "preemption", "name"]) form.elements[f].value = st[f];
   form.dataset.placement = st.placement;
-  for (const w of ["least_allocated", "most_allocated", "balanced_allocation"]) form.elements[w].value = st.score_weights[w];
+  for (const w of ["least_allocated", "most_allocated", "balanced_allocation", "node_affinity"]) form.elements[w].value = st.score_weights[w];
 }
 
 // ---- sync panel ----
@@ -315,6 +317,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const price = f.elements.price.value.trim();
       const body = {
         name: f.elements.name.value.trim(), cpu_m: intField(f, "cpu_m", "CPU"), mem_mib: intField(f, "mem_mib", "Memory"),
+        gpu: intField(f, "gpu", "GPUs"),
         labels: parseLabels(f.elements.labels.value, "Labels"), taints: parseKVList(f.elements.taints.value, "Taints"),
         hourly_cost_cents: price === "" ? null : intField(f, "price", "Price"),
       };
@@ -334,6 +337,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const body = {
         name: f.elements.name.value.trim(), cpu_m: intField(f, "cpu_m", "CPU"), mem_mib: intField(f, "mem_mib", "Memory"),
         priority: intField(f, "priority", "Priority"), labels: parseLabels(f.elements.labels.value, "Labels"),
+        gpu: intField(f, "gpu", "GPUs"), node_affinity: f.elements.node_affinity.value.trim(),
         node_selector: parseLabels(f.elements.node_selector.value, "Node selector"),
         tolerations: parseKVList(f.elements.tolerations.value, "Tolerations"), anti_affinity: null,
       };
@@ -363,6 +367,7 @@ document.addEventListener("DOMContentLoaded", () => {
           least_allocated: intField(sf, "least_allocated", "LeastAllocated weight"),
           most_allocated: intField(sf, "most_allocated", "MostAllocated weight"),
           balanced_allocation: intField(sf, "balanced_allocation", "BalancedAllocation weight"),
+          node_affinity: intField(sf, "node_affinity", "NodeAffinity weight"),
         },
       };
       await api("PUT", "/api/strategy", body);

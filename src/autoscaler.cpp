@@ -56,13 +56,13 @@ std::int64_t min_cover_cost_dp(std::span<const NodeType> types, Resources demand
   const std::int64_t need_m = ceil_div(demand.mem_mib, dp.autoscale_mem_unit_mib);
   // Checked by division before multiplying, so a huge demand cannot wrap the table size.
   const std::int64_t need_g = std::max<std::int64_t>(0, demand.gpu);  // whole devices: no unit
-  const std::int64_t depth = need_g + 1;
   if (need_c >= dp.max_cells || need_m >= dp.max_cells || need_g >= dp.max_cells ||
-      need_m + 1 > dp.max_cells / depth || need_c + 1 > dp.max_cells / ((need_m + 1) * depth)) {
+      need_c + 1 > dp.max_cells / (need_m + 1) || need_g + 1 > dp.max_cells / ((need_c + 1) * (need_m + 1))) {
     too_large = true;
     return -1;
   }
-  const std::int64_t cols = (need_m + 1) * depth;
+  const std::int64_t cols = need_m + 1;
+  const std::int64_t plane = (need_c + 1) * cols;
   std::vector<std::int64_t> tc(types.size()), tm(types.size()), tg(types.size());
   for (std::size_t t = 0; t < types.size(); ++t) {
     tc[t] = types[t].allocatable.cpu_m / dp.autoscale_cpu_unit_m;
@@ -71,19 +71,19 @@ std::int64_t min_cover_cost_dp(std::span<const NodeType> types, Resources demand
   }
 
   constexpr std::int64_t kInf = std::numeric_limits<std::int64_t>::max() / 4;
-  const std::size_t cells = static_cast<std::size_t>((need_c + 1) * cols);
+  const std::size_t cells = static_cast<std::size_t>((need_g + 1) * plane);
   std::vector<std::int64_t> cost(cells, kInf);
   std::vector<std::uint32_t> choice(cells, 0);
-  auto at = [cols, depth](std::int64_t c, std::int64_t m, std::int64_t g) {
-    return static_cast<std::size_t>(std::max<std::int64_t>(0, c) * cols + std::max<std::int64_t>(0, m) * depth +
-                                    std::max<std::int64_t>(0, g));
+  auto at = [cols, plane](std::int64_t c, std::int64_t m, std::int64_t g) {
+    return static_cast<std::size_t>(std::max<std::int64_t>(0, g) * plane + std::max<std::int64_t>(0, c) * cols +
+                                    std::max<std::int64_t>(0, m));
   };
   cost[0] = 0;
   // Every dependency (c - tc, m - tm, g - tg) comes earlier in row-major order, as long as the type
   // reduces some remaining demand; a type that reduces nothing would point a cell at itself.
-  for (std::int64_t c = 0; c <= need_c; ++c) {
-    for (std::int64_t m = 0; m <= need_m; ++m) {
-      for (std::int64_t g = 0; g <= need_g; ++g) {
+  for (std::int64_t g = 0; g <= need_g; ++g) {
+    for (std::int64_t c = 0; c <= need_c; ++c) {
+      for (std::int64_t m = 0; m <= need_m; ++m) {
         if (c == 0 && m == 0 && g == 0) continue;
         const std::size_t here = at(c, m, g);
         for (std::size_t t = 0; t < types.size(); ++t) {
@@ -116,7 +116,14 @@ bool type_can_host(const NodeType& type, const Pod& pod) {
     auto it = type.labels.find(kv.first);
     return it != type.labels.end() && it->second == kv.second;
   });
-  return selector_ok && std::all_of(type.taints.begin(), type.taints.end(), [&](const KeyValue& taint) {
+  // The node would carry one of the type's zones: any one that satisfies the pod will do.
+  bool affinity_ok = type.zones.empty() && required_affinity_matches(pod.node_affinity, type.labels);
+  for (std::size_t i = 0; i < type.zones.size() && !affinity_ok; ++i) {
+    Labels labels = type.labels;
+    labels["zone"] = type.zones[i];
+    affinity_ok = required_affinity_matches(pod.node_affinity, labels);
+  }
+  return selector_ok && affinity_ok && std::all_of(type.taints.begin(), type.taints.end(), [&](const KeyValue& taint) {
            return std::find(pod.tolerations.begin(), pod.tolerations.end(), taint) != pod.tolerations.end();
          });
 }

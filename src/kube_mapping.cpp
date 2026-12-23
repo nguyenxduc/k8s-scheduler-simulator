@@ -166,8 +166,30 @@ constexpr const char* kPreferred = "preferredDuringSchedulingIgnoredDuringExecut
 
 void map_affinity(const json& aff, KubePod& out) {
   if (const auto& na = sub(aff, "nodeAffinity"); !na.empty()) {
-    if (na.contains(kRequired)) out.ignored.push_back("nodeAffinity");
-    if (na.contains(kPreferred)) out.ignored.push_back("preferredDuringScheduling nodeAffinity");
+    const auto term = [&](const json& t) {
+      NodeTerm reqs;
+      for (const json& e : objects(t, "matchExpressions")) {
+        NodeRequirement r{str(e, "key"), parse_node_op(str(e, "operator"), "pod " + out.name + ": "), {}};
+        if (const auto v = e.find("values"); v != e.end() && !v->is_null()) r.values = v->get<std::vector<std::string>>();
+        check_requirement(r, "pod " + out.name + ": ");
+        reqs.push_back(std::move(r));
+      }
+      return reqs;
+    };
+    if (na.contains(kRequired)) {
+      const json& terms = objects(sub(na, kRequired), "nodeSelectorTerms");
+      const bool by_field = std::any_of(terms.begin(), terms.end(), [](const json& t) { return !objects(t, "matchFields").empty(); });
+      if (terms.empty() || by_field) {
+        out.ignored.push_back(by_field ? "nodeAffinity matchFields" : "nodeAffinity");
+      } else {
+        for (const json& t : terms) out.pod.node_affinity.required.push_back(term(t));
+      }
+    }
+    for (const json& p : objects(na, kPreferred)) {
+      PreferredNodeTerm t{p.value("weight", 1), term(sub(p, "preference"))};
+      if (t.weight < 1 || t.weight > 100) throw InputError("preferred nodeAffinity weight must be 1 to 100");
+      if (!t.term.empty()) out.pod.node_affinity.preferred.push_back(std::move(t));  // an empty one is a no-op
+    }
   }
   if (const auto& pa = sub(aff, "podAffinity"); !pa.empty()) {
     if (pa.contains(kRequired)) out.ignored.push_back("podAffinity");
@@ -223,7 +245,9 @@ KubeNode map_node(const json& obj) {
     n.spec.labels = string_map(sub(meta, "labels"));
     if (const auto z = n.spec.labels.find("topology.kubernetes.io/zone"); z != n.spec.labels.end())
       n.spec.labels["zone"] = z->second;
-    n.spec.allocatable = parse_resources(sub(sub(obj, "status"), "allocatable"), false);
+    const auto& allocatable = sub(sub(obj, "status"), "allocatable");
+    n.spec.allocatable = parse_resources(allocatable, false);
+    if (const std::string pods = str(allocatable, "pods"); !pods.empty()) n.spec.max_pods = parse_cpu_millis(pods) / 1000;
     const auto& spec = sub(obj, "spec");
     n.spec.schedulable = !spec.value("unschedulable", false);
     for (const auto& t : objects(spec, "taints")) {

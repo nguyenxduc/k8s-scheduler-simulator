@@ -24,11 +24,11 @@ struct ScoreResult {
 
 struct NodeExplanation {
   NodeId node = 0;
-  std::vector<FilterResult> filters;  // always all five, kube-scheduler order
+  std::vector<FilterResult> filters;  // every filter plugin, in the order they run
   bool feasible = false;
   bool scored = false;                // false when skipped by sample_percent or placement isn't kube-default
   bool sampled_out = false;           // kube-default, feasible, and skipped by sample_percent
-  std::vector<ScoreResult> scores;    // kube-default and scored only
+  std::vector<ScoreResult> scores;    // kube-default and scored only; plugins with a say on this pod
   std::int64_t total = 0;
   std::string placement_note;         // first-fit / best-fit reason, else empty
 };
