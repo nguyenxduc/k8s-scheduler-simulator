@@ -55,3 +55,13 @@ python3 tools/plot.py results/kube-default results/ffd-batch --out docs/img/
 Each run folder becomes one line, named after the folder. The script writes
 `utilization.png` (CPU allocated, %) and `pending.png` (pods waiting) and takes at most 4
 runs per chart.
+
+`plot_scaling.py` charts the CSV of the throughput benchmark: `ksim_throughput > results/throughput.csv`, then
+`python3 tools/plot_scaling.py results/throughput.csv --out docs/img/scaling.png`.
+
+## Real clusters
+
+Both scripts need docker, kind and kubectl, and create a throwaway cluster.
+
+- `kind-demo.sh`: a cluster to watch with `ksim serve --kube-proxy`.
+- `kind-schedule.sh`: runs `ksim schedule` on a cluster and checks where the pods went.

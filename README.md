@@ -1,4 +1,4 @@
-# ksim: a Kubernetes scheduler simulator in C++20
+# ksim: a Kubernetes scheduler and simulator in C++20
 
 [![CI](https://github.com/nguyenxduc/k8s-scheduler-simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyenxduc/k8s-scheduler-simulator/actions/workflows/ci.yml)
 
@@ -10,7 +10,8 @@ greedy heuristic and an exact dynamic-programming solver can be run on the same 
 and compared on cost, utilization, waiting time and decision latency. It replays synthetic
 traces and real Alibaba cluster data, up to 1 million pods on 10,000 nodes. A local web UI
 (`ksim serve`) explains each decision per node and plugin, follows a real cluster through
-`kubectl proxy`, and runs strategy comparisons in the browser.
+`kubectl proxy`, and runs strategy comparisons in the browser. The same engine also runs as a
+real secondary scheduler (`ksim schedule`) that binds pods on a live cluster.
 
 Every number below comes from a command listed in [docs/results.md](docs/results.md).
 
@@ -27,12 +28,14 @@ Every number below comes from a command listed in [docs/results.md](docs/results
                                                   ▼
                        Scheduler, one pod at a time (or a batch for ffd-batch):
                          filter  ── NodeSearch (segment tree) finds nodes with room
-                                    + selector, taints, anti-affinity, schedulable
-                         score   ── least-allocated / most-allocated / balanced
+                                    + filter plugins: selector, node affinity,
+                                    taints, anti-affinity, schedulable
+                         score   ── score plugins: least-allocated / most-allocated /
+                                    balanced / node affinity
                                     (threads > 1: filter + score run in parallel over
                                     node-id ranges instead of walking the tree)
                          bind    ── ClusterState (single source of truth, invariants)
-                         preempt ── greedy or 2-D knapsack DP victim selection
+                         preempt ── greedy or knapsack DP victim selection
                                                   ▼
                        Autoscaler: greedy or DP cover of pending demand, checked by FFD
                        packing; idle nodes removed after idle_ms
@@ -51,22 +54,50 @@ Every number below comes from a command listed in [docs/results.md](docs/results
                                      └─► JobRunner: background Simulator runs for the Simulate tab
 ```
 
+`ksim schedule` puts the same engine to work on a real cluster:
+
+```
+                      ┌─ node watch ─┐                        ┌─ bind workers (TaskPool) ─┐
+ kubectl proxy ─GET─► │              ├─► inbox ─► owner thread │ POST pods/{name}/binding  ├─► kubectl proxy
+                      └─ pod watch ──┘     ▲       │  queue, decide, assume ─► tasks       │
+                                           │       └─ scoring workers (ThreadPool)         │
+                                           └────────────── bind results ───────────────────┘
+```
+
+One thread owns the cluster state, so filtering and scoring read it without locks. Everyone
+else appends to the inbox, which the owner swaps out between decisions. A decision is
+*assumed* in memory at once and its network call goes to a worker, so the next decision sees
+the node as taken and does not wait for the API server. A refused binding gives the room back
+and retries the pod with backoff.
+
 The scheduling engine (event loop, queue, scheduler, cluster state, autoscaler) does no I/O.
 Files are touched only by the config/trace readers, the CLI, Simulate jobs (traces) and
-`Server` (the static `web/` files); the network only by `Server` and `KubeSync`.
+`Server` (the static `web/` files); the network only by `Server`, `KubeSync`, `KubeBinder` and
+`MetricsServer`.
+
+**Plugins.** Every filter and score is a class (`FilterPlugin` or `ScorePlugin` in
+[framework.hpp](include/ksim/framework.hpp)) with a name, `applies(pod)`, and `passes` or
+`score`. A new rule is one class and one `scheduler.framework().add(...)`; the decision and the
+explanation table both pick it up.
+
+**Threads.** `ThreadPool::parallel_for` splits one loop over the scoring threads, which spin
+briefly between decisions because a decision takes microseconds. `TaskPool::submit` returns a
+`std::future` and serves blocking network calls. They are separate so that a slow API server
+never takes a scoring thread.
 
 ## Algorithms and why
 
 | Algorithm | Problem it solves | Cost | Measured |
 |---|---|---|---|
-| **Segment tree** over node free CPU/memory (max per range) | "First node this pod fits on" without scanning every node | O(log n) update; a query skips every range whose max free is too small | 43.9 ns vs 6,067 ns for a linear scan on 10,000 nodes |
+| **Segment tree** over node free CPU/memory (max per range) | "First node this pod fits on" without scanning every node | O(log n) update; a query skips every range whose max free is too small | 46.5 ns vs 1,511 ns for a linear scan on 10,000 nodes |
 | **Min-heap event queue**, ordered by (time, event type, sequence) | Discrete-event time: jump between events instead of ticking; same-millisecond events in a fixed order, so runs are reproducible | O(log n) per event | the 1M-pod run gave an identical summary on two separate runs |
-| **Greedy preemption** (kube-scheduler's heuristic: evict lowest priority first, then reprieve) | Make room for a high-priority pod | O(k log k), k pods on the node | 126 ns per node with 8 victims |
-| **2-D 0/1 knapsack DP** (min-cost cover of missing CPU and memory) | The cheapest set of victims, where cost = Σ(priority + 1) | O(k · CPU units · memory units) | 8 victims: 7.5% cheaper than greedy (267.9 vs 289.7) but 50 µs vs 126 ns. 110 victims: the default 100m / 256 MiB grid loses to greedy (1,012.8 vs 999.8) because rounding wastes capacity; a 10m / 64 MiB grid is 10.1% cheaper than greedy (898.4) at 59 ms |
-| **First-fit decreasing** bin packing | Place a batch largest-first (`ffd-batch`), verify autoscaler plans | O(n · bins) | 16 items: 7.03 bins in 0.47 µs |
-| **Bitmask DP over subsets** (exact, O(3ⁿ), n ≤ 16) | Optimal bin count, as a baseline that shows how far FFD is from optimal | O(3ⁿ) | 16 items: 6.70 bins in 38 ms; FFD uses 4.9% more bins |
-| **Unbounded 2-D knapsack** (`dp-cover` autoscaler) vs **cheapest-per-unit greedy** | Which node types to buy for the pending pods | O(types · CPU units · memory units) | Alibaba trace: the `dp` strategy (DP preemption + DP autoscaler) costs $13,930 vs $13,948 for kube-default (0.1% less); on the synthetic trace it costs more ($2.92 vs $2.87) |
-| **Parallel filter/score** with a deterministic id-order reduce | Score 10,000 nodes per decision within the latency budget | O(n / threads) + O(n) reduce | 240 µs at 1 thread → 58.8 µs at 8 threads (4.1×), identical results |
+| **Greedy preemption** (kube-scheduler's heuristic: evict lowest priority first, then reprieve) | Make room for a high-priority pod | O(k log k), k pods on the node | 137 ns per node with 8 victims |
+| **0/1 knapsack DP** (min-cost cover of missing CPU, memory and GPUs) | The cheapest set of victims, where cost = Σ(priority + 1) | O(k · CPU units · memory units) | 8 victims: 7.5% cheaper than greedy (267.9 vs 289.7) but 48 µs vs 137 ns. 110 victims: the default 100m / 256 MiB grid loses to greedy (1,012.8 vs 999.8) because rounding wastes capacity; a 10m / 64 MiB grid is 10.1% cheaper than greedy (898.4) at 59 ms |
+| **First-fit decreasing** bin packing | Place a batch largest-first (`ffd-batch`), verify autoscaler plans | O(n · bins) | 16 items: 7.03 bins in 0.50 µs |
+| **Bitmask DP over subsets** (exact, O(3ⁿ), n ≤ 16) | Optimal bin count, as a baseline that shows how far FFD is from optimal | O(3ⁿ) | 16 items: 6.70 bins in 25 ms; FFD uses 4.9% more bins |
+| **Unbounded knapsack** (`dp-cover` autoscaler) vs **cheapest-per-unit greedy** | Which node types to buy for the pending pods | O(types · CPU units · memory units) | Alibaba trace: the `dp` strategy (DP preemption + DP autoscaler) costs $13,930 vs $13,948 for kube-default (0.1% less); on the synthetic trace it costs more ($2.92 vs $2.87) |
+| **Parallel filter/score** with a deterministic id-order reduce | Score 10,000 nodes per decision within the latency budget | O(n / threads) + O(n) reduce | 191 µs at 1 thread → 51.3 µs at 8 threads (3.7×), identical results |
+| **Structure-of-arrays node columns** | The scan reads a few bytes per node instead of whole `Node` objects | same O(n), fewer cache misses | linear scan of 10,000 nodes 3.6× faster than before the change |
 | **Log-bucket histogram** (16 sub-buckets per power of two) | p50/p99 latency in fixed memory | O(1) record, 1,024 buckets | exact below 16, otherwise about 3% relative error (bucket midpoint) |
 
 **Which placement wins depends on the workload.** On the Alibaba trace with autoscaling,
@@ -76,6 +107,13 @@ every node, so large pods find no room and the autoscaler buys more nodes.
 
 ![CPU allocated over time](docs/img/utilization.png)
 ![Pending pods over time](docs/img/pending.png)
+
+**Throughput:** placing 10,000 pods on 5,000 nodes goes from 9,500 pods/s on one thread to
+34,800 on eight (3.7×), and the P99 decision from 158 µs to 64 µs. On 1,000 nodes the gain ends
+at 4 threads: a decision is then so short that coordinating the threads costs as much as it
+saves. This measures decisions only; on a real cluster the API server sets the pace.
+
+![Throughput and decision latency by thread count](docs/img/scaling.png)
 
 **Scale:** 1,000,000 pods on 10,000 nodes with 8 threads took 960 s, with decision latency
 p50 270 µs and p99 2.7 ms. With 8 threads, filter and score use the parallel range scan,
@@ -90,7 +128,8 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - A preempted or evicted pod restarts from scratch with its full duration.
 - Victim cost is Σ(priority + 1), with negative priorities counted as 0, not kube-scheduler's ordered list of tie-breakers.
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
-- Resources are CPU and memory only, as integers (millicores, MiB). There is no floating point in any scheduling decision.
+- Preferred node affinity is scored as the matched share of the pod's total weight, not scaled by the best node.
+- Resources are CPU, memory and whole GPUs only, as integers (millicores, MiB, devices). GPUs must fit but do not affect the utilization scores or metrics. There is no floating point in any scheduling decision.
 - A pending pod with the same requests and constraints as one that just failed in the same scheduling pass is skipped as still unschedulable, so `decision_us_p50`/`decision_us_p99` do not count it.
 
 ## Web UI
@@ -122,7 +161,9 @@ its note describes.
 has one row per node: every filter (pass, or the reason it failed), every score plugin (raw
 score × weight), the total, and the chosen node. Preemption shows its victims. Each pod keeps
 its last 20 attempts. You can change the strategy, export or import a snapshot, and load a
-`kubectl get nodes,pods -o json` file.
+`kubectl get nodes,pods -o json` file. Node affinity has a text form, also used in trace files:
+`zone:In:a/b&gpu:Exists|80@disk:In:ssd` means "zone a or b and a gpu label; prefer ssd, weight
+80" (`&` joins the requirements of a term, `|` separates terms, `N@` marks a preferred one).
 
 ![Playground tab](docs/img/ui-playground.png)
 
@@ -135,7 +176,7 @@ cluster and strategies. The run is a background job with progress and Cancel. Th
 ### Live sync with a real cluster
 
 ksim never reads kubeconfig, certificates or tokens. `kubectl proxy` does authentication and
-TLS, and ksim sends it only `GET` list and watch requests. It never writes to the cluster.
+TLS, and `ksim serve` sends it only `GET` list and watch requests. It never writes to the cluster.
 
 1. Start a proxy: `kubectl proxy --port 8001`.
 2. Start ksim: `build/release/apps/ksim serve --kube-proxy http://127.0.0.1:8001`, or press
@@ -157,8 +198,47 @@ real scheduler binds the pod, the status bar counts agreement: the same node, an
 gives the real node the same score as its own pick). Disagreements are listed and expected. The
 real scheduler has plugins ksim lacks (topology spread, inter-pod affinity, image locality),
 breaks ties at random and samples nodes on large clusters. Rules ksim does not model, such as
-node affinity, are listed in the Live sync panel as ignored. Agreement measured on a kind
+inter-pod affinity, are listed in the Live sync panel as ignored. Agreement measured on a kind
 cluster: [docs/results.md](docs/results.md#live-sync-end-to-end-kind).
+
+## Run as a real scheduler
+
+`ksim schedule` is a secondary scheduler: it places pods whose `spec.schedulerName` is
+`cpp-scheduler`, next to the cluster's own scheduler, which keeps every other pod.
+
+```bash
+kubectl proxy --port 8001 &
+build/release/apps/ksim schedule --api http://127.0.0.1:8001 --threads 4
+curl http://127.0.0.1:9464/metrics     # Prometheus text; /healthz answers too
+```
+
+Flags: `--scheduler-name NAME`, `--strategy FILE` (placement and weights; preemption and the
+autoscaler are ignored), `--threads N` (scoring), `--bind-workers N` (default 4),
+`--metrics-port N` (default 9464, on 127.0.0.1), `--drain-ms N` (default 5000).
+
+`tools/kind-schedule.sh` shows it end to end on a throwaway `kind` cluster: it applies
+[examples/k8s/cpp-scheduler-demo.yaml](examples/k8s/cpp-scheduler-demo.yaml), checks where
+every pod went, prints the metrics and stops ksim. Results, including a burst past the
+kubelet's pod limit with an API outage in the middle:
+[docs/results.md](docs/results.md#real-scheduling-end-to-end-kind).
+
+- **What it writes.** One kind of request: `POST .../pods/{name}/binding`, for pods that name
+  this scheduler. The body carries the pod's uid, so a pod recreated under the same name is
+  refused, not bound by mistake. It never evicts or deletes, and it never sees your credentials;
+  the proxy's identity needs to be allowed to create `pods/binding`.
+- **What it refuses.** A pod with a hard rule ksim does not model stays Pending and is logged
+  with the rule: required inter-pod affinity, anti-affinity beyond one label per node or zone,
+  node affinity by field, tolerations of every taint of one effect,
+  `DoNotSchedule` topology spread, volume claims, host ports, scheduling gates, resource claims,
+  pod-level resources, and extended resources other than `nvidia.com/gpu`.
+- **What it does not check.** The required anti-affinity of pods *already running* against the
+  new pod. Do not mix such pods with ksim's on the same nodes.
+- **Stopping.** SIGINT or SIGTERM: no new decisions, queued bindings get `--drain-ms` to finish,
+  exit code 0. `ksim serve` stops cleanly on the same signals.
+- **Logs** are one JSON object per line on stderr. **Metrics** cover attempts by result, decision
+  and binding latency histograms, pods per queue, and busy time per worker pool.
+- Run one instance per scheduler name. There is no leader election; a second one would only
+  cause refused bindings.
 
 ## Run with Docker
 
@@ -176,12 +256,11 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/results:/app/results" ksim r
 
 docker run --rm --entrypoint ksim_bench ksim   # micro-benchmarks
 
-docker run --rm --init -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
+docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
 ```
 
 In the container `ksim serve` must listen on `0.0.0.0` for Docker's port mapping to reach it;
-`-p 127.0.0.1:3000:3000` still publishes it on the host's loopback only. `--init` runs a small
-init process as PID 1 so Ctrl+C and `docker stop` stop the server at once. Map the same port
+`-p 127.0.0.1:3000:3000` still publishes it on the host's loopback only. Map the same port
 number on both sides: the server accepts only `localhost`, `127.0.0.1` or `[::1]` with its own
 port in the `Host` header.
 
@@ -191,7 +270,7 @@ WSL2 Ubuntu 24.04) is:
 
 ```bash
 kubectl proxy --port 8001 --accept-hosts='^host\.docker\.internal$' --reject-methods='^(POST|PUT|PATCH|DELETE)$'
-docker run --rm --init -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0 \
+docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0 \
        --kube-proxy http://host.docker.internal:8001
 ```
 
@@ -228,8 +307,9 @@ $K compare --cluster examples/cluster.json --trace examples/real-sample.csv \
        --strategy examples/strategy-default.json --strategy examples/strategy-dp.json \
        --strategy examples/strategy-firstfit.json --strategy examples/strategy-ffd.json
 
-# micro-benchmarks
+# micro-benchmarks, and throughput by thread count
 build/release/bench/ksim_bench
+build/release/bench/ksim_throughput
 
 # web UI at http://localhost:3000 (see "Web UI" above)
 $K serve
@@ -237,9 +317,11 @@ $K serve
 
 A strategy file picks the placement (`kube-default`, `first-fit`, `best-fit`, `ffd-batch`),
 node search (`segtree`, `linear`), `sample_percent` (score only the first N% of feasible
-nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemption (`none`, `greedy`,
+nodes, like kube-scheduler's percentageOfNodesToScore), score weights (`least_allocated`,
+`most_allocated`, `balanced_allocation`, `node_affinity`), preemption (`none`, `greedy`,
 `dp-knapsack`), autoscaler (`greedy`, `dp-cover`), DP grid sizes and thread count. See
-`examples/`. Unknown fields in a strategy file are an error, so a misspelled key cannot be silently ignored. To replay the real Alibaba trace or draw the charts, see
+`examples/`. Node types take an optional `gpu` count, and trace files two optional last columns,
+`gpu,node_affinity`. Unknown fields in a strategy file are an error, so a misspelled key cannot be silently ignored. To replay the real Alibaba trace or draw the charts, see
 [tools/README.md](tools/README.md).
 
 ## Testing
@@ -251,6 +333,7 @@ nodes, like kube-scheduler's percentageOfNodesToScore), score weights, preemptio
 - **Determinism:** the same trace gives a byte-identical `summary.json` (wall-clock fields excluded) across repeated runs and across 1 and 8 threads.
 - **Edge cases:** oversized pods terminate instead of retrying forever, node failures requeue pods and ignore their stale finish events, malformed input files fail with the file and line, and empty traces produce a valid summary.
 - **Live sync and HTTP API:** sync runs against an in-process fake Kubernetes API server (list, chunked watch, bookmarks, `410 Gone` then relist, dropped connections) and asserts that only `GET` was sent. API tests start the server on an ephemeral port and check each endpoint's success and error paths, including malformed and oversized bodies.
-- **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded, sync, server and playground tests, MSVC with `/W4 /WX`, and a Docker job that builds the image, runs the comparison, then starts `ksim serve` in the container and requests `/api/state`.
+- **Real scheduling:** `ksim schedule` runs against the same fake API server, which also accepts bindings: refused, stalled and lost bindings, stale watch events, nodes that vanish or arrive late, draining on shutdown, and a churn test from several threads that checks no node is ever promised more than it has. A test asserts that nothing but `GET` and binding `POST`s was sent.
+- **CI** (GitHub Actions): GCC 13 and Clang 17 debug builds, AddressSanitizer + UndefinedBehaviorSanitizer on the full suite, ThreadSanitizer on the threaded, sync, scheduling, server and playground tests, MSVC with `/W4 /WX`, and a Docker job that builds the image, runs the comparison, then starts `ksim serve` in the container and requests `/api/state`.
 
-Design notes: [the simulator spec](docs/superpowers/specs/2026-12-18-k8s-scheduler-simulator-design.md) and [the web UI and live sync spec](docs/superpowers/specs/2026-12-19-ksim-web-ui-design.md).
+Design notes: [the simulator spec](docs/superpowers/specs/2026-12-18-k8s-scheduler-simulator-design.md), [the web UI and live sync spec](docs/superpowers/specs/2026-12-19-ksim-web-ui-design.md) and [the real scheduler spec](docs/superpowers/specs/2026-12-23-real-scheduler-design.md).

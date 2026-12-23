@@ -19,7 +19,7 @@ WORKDIR /app
 USER ubuntu
 ENTRYPOINT ["ksim"]
 # With no arguments the container runs the four-strategy comparison on the sample trace.
-# Web UI: docker run --rm --init -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0
+# Web UI: docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0
 CMD ["compare", "--cluster", "examples/cluster.json", "--trace", "examples/sample-trace.csv", \
      "--strategy", "examples/strategy-default.json", "--strategy", "examples/strategy-dp.json", \
      "--strategy", "examples/strategy-firstfit.json", "--strategy", "examples/strategy-ffd.json"]

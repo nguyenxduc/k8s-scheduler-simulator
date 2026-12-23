@@ -52,32 +52,32 @@ ksim_bench --benchmark_min_time=0.2s
 ```
 
 ```
--------------------------------------------------------------------
-Benchmark                         Time             CPU   Iterations
--------------------------------------------------------------------
-BM_Search/linear/1000           644 ns          595 ns       469574
-BM_Search/linear/10000         6067 ns         5601 ns        49326
-BM_Search/segtree/1000         29.9 ns         27.6 ns     10145011
-BM_Search/segtree/10000        43.9 ns         40.6 ns      6866212
-BM_Preempt/greedy/8             126 ns          117 ns      2392133 cost=289.688
-BM_Preempt/greedy/32            387 ns          357 ns       781015 cost=514.812
-BM_Preempt/greedy/110          1343 ns         1240 ns       239388 cost=0.999812k
-BM_Preempt/dp/8               50355 ns        46483 ns         6211 cost=267.875
-BM_Preempt/dp/32             191564 ns       176831 ns         1520 cost=516.938
-BM_Preempt/dp/110            715247 ns       660186 ns          441 cost=1.01281k
-BM_Preempt/dp_fine/8        9010365 ns      8317264 ns           33 cost=267.875
-BM_Preempt/dp_fine/32       8372912 ns      7728673 ns           37 cost=496.938
-BM_Preempt/dp_fine/110     59018572 ns     54479278 ns            5 cost=898.375
-BM_Packing/ffd/10               234 ns          216 ns      1322983 bins=4.61
-BM_Packing/ffd/14               370 ns          341 ns       795706 bins=6.21
-BM_Packing/ffd/16               473 ns          427 ns       644141 bins=7.03
-BM_Packing/optimal/10         60083 ns        55461 ns         4984 bins=4.48
-BM_Packing/optimal/14       4297766 ns      3967106 ns           68 bins=5.99
-BM_Packing/optimal/16      38150108 ns     35218307 ns            8 bins=6.7
-BM_ScheduleOne/threads:1        240 us          221 us         1247
-BM_ScheduleOne/threads:2        114 us          105 us         2842
-BM_ScheduleOne/threads:4       78.3 us         72.2 us         4771
-BM_ScheduleOne/threads:8       58.8 us         54.1 us         5228
+------------------------------------------------------------------------------
+Benchmark                                    Time             CPU   Iterations
+------------------------------------------------------------------------------
+BM_Search/linear/1000                      187 ns          187 ns      1397270
+BM_Search/linear/10000                    1511 ns         1397 ns       196416
+BM_Search/segtree/1000                    34.1 ns         31.5 ns      8999341
+BM_Search/segtree/10000                   46.5 ns         42.9 ns      6506473
+BM_Preempt/greedy/8                        137 ns          125 ns      2242830 cost=289.688
+BM_Preempt/greedy/32                       407 ns          376 ns       736746 cost=514.812
+BM_Preempt/greedy/110                     1297 ns         1197 ns       235358 cost=0.999812k
+BM_Preempt/dp/8                          47839 ns        44160 ns         6566 cost=267.875
+BM_Preempt/dp/32                        186561 ns       172160 ns         1624 cost=516.938
+BM_Preempt/dp/110                       686980 ns       634107 ns          445 cost=1.01281k
+BM_Preempt/dp_fine/8                   1948844 ns      1848976 ns          147 cost=267.875
+BM_Preempt/dp_fine/32                  8174637 ns      7728297 ns           38 cost=496.938
+BM_Preempt/dp_fine/110                59243937 ns     55222605 ns            5 cost=898.375
+BM_Packing/ffd/10                          257 ns          241 ns      1184672 bins=4.61
+BM_Packing/ffd/14                          409 ns          384 ns       750499 bins=6.21
+BM_Packing/ffd/16                          497 ns          467 ns       593210 bins=7.03
+BM_Packing/optimal/10                    44171 ns        44067 ns         6488 bins=4.48
+BM_Packing/optimal/14                  2892218 ns      2926244 ns           91 bins=5.99
+BM_Packing/optimal/16                 24942678 ns     25061680 ns           11 bins=6.7
+BM_ScheduleOne/threads:1                   191 us          192 us         1460
+BM_ScheduleOne/threads:2                  90.4 us         90.7 us         3058
+BM_ScheduleOne/threads:4                  55.7 us         55.9 us         3958
+BM_ScheduleOne/threads:8                  51.3 us         49.6 us         6531
 ```
 
 - `BM_Search`: first node that fits, on a ~90%-full cluster; query sizes cycle 100m-1000m.
@@ -85,7 +85,36 @@ BM_ScheduleOne/threads:8       58.8 us         54.1 us         5228
 - `BM_Packing`: `bins` = mean over 100 random instances, bin 4000m / 16 GiB.
 - `BM_ScheduleOne`: one kube-default decision on 10,000 nodes, by thread count.
 
+**What the contiguous node columns changed.** Free and allocatable resources moved from the `Node` objects into one array per field. Medians of 3 repetitions, built and run on the same day at commit `728c155` (before) and with the columns, GPU and plugin work (after): a linear scan of 10,000 nodes went from 5,231 ns to 1,443 ns, and `BM_ScheduleOne` from 257 to 192 µs at 1 thread and from 73 to 54 µs at 8. The segment-tree query became about 6% slower (41.6 to 44.2 ns), the cost of a third resource.
+
+## Placement throughput by thread count
+
+```
+build/release/bench/ksim_throughput > results/throughput.csv
+python3 tools/plot_scaling.py results/throughput.csv --out docs/img/scaling.png
+```
+
+10,000 mixed pods (100m-450m, 128-1,024 MiB, a quarter of them with a node selector) placed one at a time on an empty cluster with kube-default scoring. This is the decision and the in-memory bind, without API calls. Each row is the round with the median throughput out of 5; P50 and P99 are exact, over the 10,000 decisions of that round. The program also checks that every thread count puts every pod on the same node.
+
+```
+nodes,threads,pods_per_s,p50_us,p99_us
+1000,1,47682,18.6,36.8
+1000,2,92867,9.5,21.1
+1000,4,139493,6.3,19.4
+1000,8,136770,6.9,20.7
+5000,1,9542,92.3,157.9
+5000,2,18932,45.5,101.6
+5000,4,30649,29.5,55.7
+5000,8,34835,26.9,63.8
+```
+
+![Throughput and decision latency by thread count](img/scaling.png)
+
+Two threads double the throughput at both sizes. On 5,000 nodes 8 threads reach 3.7 times one thread. On 1,000 nodes the gain stops at 4 threads (2.9 times): a decision is then about 6 µs, and handing out chunks and waiting for the last thread takes a growing share of it. The CPU has 8 physical cores, so 8 threads also compete with everything else on the machine. A second run gave the same picture (within 5%, except P99 on 5,000 nodes, which moved by up to 15%).
+
 ## Scale run: 1M pods on 10,000 nodes
+
+Measured before the node columns and plugin framework; not repeated since.
 
 ```
 ksim gen --pods 1000000 --rate-per-s 2000 --mean-duration-ms 15000 --out data/1m.csv
@@ -115,7 +144,7 @@ decision_us_p99: 2686
 run wall=959.68s maxrss=672204KB
 ```
 
-Targets were < 5 minutes wall and < 1 ms decision p99. **Both were missed:** 960 s wall and 2.7 ms p99. This run was not profiled. The likely cost is retries rather than single decisions: each cluster change sends unschedulable pods back through filtering, and each failed high-priority pod searches all 10,000 nodes for preemption victims (17,202 evictions). One clean decision on 10,000 nodes takes 59 µs at 8 threads (`BM_ScheduleOne` above).
+Targets were < 5 minutes wall and < 1 ms decision p99. **Both were missed:** 960 s wall and 2.7 ms p99. This run was not profiled. The likely cost is retries rather than single decisions: each cluster change sends unschedulable pods back through filtering, and each failed high-priority pod searches all 10,000 nodes for preemption victims (17,202 evictions). One clean decision on 10,000 nodes takes 51 µs at 8 threads (`BM_ScheduleOne` above).
 
 `wall_total_ms` (the simulator's own steady_clock) reads 1,033 s, longer than the 960 s the OS measured for the whole process, which is impossible. This is likely WSL2 clock drift under load, so the OS figure is the one quoted.
 
@@ -125,15 +154,32 @@ Rounded or computed from the raw numbers above:
 
 | README figure | Computation |
 |---|---|
-| segment tree 43.9 ns vs linear 6,067 ns | `BM_Search/*/10000` |
+| segment tree 46.5 ns vs linear 1,511 ns | `BM_Search/*/10000` |
 | DP preemption 7.5% cheaper at 8 victims | (289.688 − 267.875) / 289.688 |
 | default-grid DP 1,012.8 vs greedy 999.8 at 110 victims | `BM_Preempt/dp/110` 1.01281k vs `greedy/110` 0.999812k |
-| fine-grid DP 10.1% cheaper at 110 victims (898.4, 59 ms) | (999.812 − 898.375) / 999.812; `dp_fine/110` 59018572 ns |
-| FFD 7.03 bins in 0.47 µs; optimal 6.70 in 38 ms; FFD 4.9% more bins | `BM_Packing/*/16`: 473 ns, 38150108 ns; 7.03 / 6.7 |
+| fine-grid DP 10.1% cheaper at 110 victims (898.4, 59 ms) | (999.812 − 898.375) / 999.812; `dp_fine/110` 59243937 ns |
+| FFD 7.03 bins in 0.50 µs; optimal 6.70 in 25 ms; FFD 4.9% more bins | `BM_Packing/*/16`: 497 ns, 24942678 ns; 7.03 / 6.7 |
 | `dp` strategy 0.1% cheaper on the real trace | (13947.57 − 13930.20) / 13947.57 |
 | first-fit 20% cheaper than kube-default on the real trace | (13947.57 − 11192.90) / 13947.57 |
-| parallel score 4.1× at 8 threads | 240 µs / 58.8 µs (`BM_ScheduleOne`) |
+| parallel score 3.7× at 8 threads | 191 µs / 51.3 µs (`BM_ScheduleOne`) |
+| 9,500 to 34,800 pods/s on 5,000 nodes (3.7×) | 34835 / 9542, throughput table |
 | scale run 960 s, p99 2.7 ms | `run wall=959.68s`, `decision_us_p99: 2686` |
+
+## Real scheduling end-to-end (kind)
+
+Run on 2026-12-23 on the machine above: Docker engine 28.5.2, kind node image `kindest/node:v1.37.0`, release build.
+
+```
+KSIM=build/release/apps/ksim tools/kind-schedule.sh
+```
+
+The script creates 1 control plane and 3 workers (`worker` has `disk=ssd`, `worker3` is tainted), starts `ksim schedule`, applies `examples/k8s/cpp-scheduler-demo.yaml` and checks the outcome. All 10 pods that should run were bound by ksim and reached Running: `db` (required affinity) on the ssd node only, `cache` (anti-affinity) on two different nodes, `web` (preferred affinity) on the ssd node. `too-big` (1,000 CPUs) and `not-modelled` (a `DoNotSchedule` topology spread) stayed Pending. SIGTERM ended ksim with exit code 0.
+
+**Burst with an outage,** done by hand on the same kind of cluster, `--threads 2 --bind-workers 16`: a deployment scaled from 0 to 230 pods, and `kubectl proxy` killed for 4 seconds about 4 seconds later.
+
+- Room for 206: the kubelet limit is 110 pods per node, two workers are untainted, and 14 pods already ran there. Afterwards both workers had exactly 110 pods, every bound pod was Running, and the other 24 were Pending.
+- 209 bindings were attempted: 206 succeeded, and 3 for one pod failed during the outage (`Failed to read connection`, then `Could not establish connection`). That pod went through backoff and was bound once the proxy was back.
+- Mean decision time 8.6 µs on 4 nodes (2.04 ms / 237), mean binding round trip 57 ms with up to 16 in flight. The API server, not the decision, sets the pace on a real cluster.
 
 ## Live sync end-to-end (kind)
 
