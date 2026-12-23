@@ -121,6 +121,7 @@ TEST_F(CliTest, ScheduleChecksItsFlags) {
            {"schedule", "--api", api, "--threads", "0"},
            {"schedule", "--api", api, "--bind-workers", "0"},
            {"schedule", "--api", api, "--metrics-port", "70000"},
+           {"schedule", "--api", api, "--metrics-host", ""},
            {"schedule", "--api", api, "--drain-ms", "-1"},
            {"schedule", "--api", api, "--scheduler-name", ""},
            {"schedule", "--api", api, "--scheduler-name", "default-scheduler"},
@@ -135,7 +136,7 @@ TEST_F(CliTest, SignalsStopTheLongRunningCommands) {
   ksim::test::FakeKubeApi api;
   api.set_list("nodes", {}, "1");
   api.set_list("pods", {}, "1");
-  const std::vector<std::string> schedule = {"schedule", "--api", api.url(), "--metrics-port", "0"};
+  const std::vector<std::string> schedule = {"schedule", "--api", api.url(), "--metrics-host", "127.0.0.2", "--metrics-port", "0"};
   const std::vector<std::string> serve = {"serve", "--port", "0", "--cluster", kSrc + "/examples/cluster.json", "--strategy",
                                           kSrc + "/examples/strategy-default.json", "--web-dir", kSrc + "/web", "--kube-proxy", api.url()};
   for (const auto& [args, signal] : {std::pair{schedule, SIGTERM}, std::pair{serve, SIGINT}}) {
@@ -149,6 +150,7 @@ TEST_F(CliTest, SignalsStopTheLongRunningCommands) {
     EXPECT_EQ(r.code, 0) << r.err;
     if (args[0] == "schedule") {
       EXPECT_NE(r.err.find("\"msg\":\"stopped\""), std::string::npos) << r.err;
+      EXPECT_NE(r.out.find("metrics on http://127.0.0.2:"), std::string::npos) << r.out;
     }
   }
 }

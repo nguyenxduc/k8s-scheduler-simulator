@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -119,6 +121,25 @@ class LiveSchedulerTest : public ::testing::Test {
 };
 
 }  // namespace
+
+// A renamed metric would otherwise leave an empty panel that nobody notices.
+TEST_F(LiveSchedulerTest, ExportsEveryMetricTheGrafanaDashboardShows) {
+  std::ifstream file(std::string(KSIM_SOURCE_DIR) + "/monitoring/grafana/ksim.json");
+  const json dashboard = json::parse(file);
+  const std::string metrics = sched.metrics_text();
+  const std::regex name("ksim_[a-z_]+");
+  int seen = 0;
+  for (const json& panel : dashboard.at("panels")) {
+    for (const json& target : panel.at("targets")) {
+      const std::string expr = target.at("expr");
+      for (std::sregex_iterator it(expr.begin(), expr.end(), name), end; it != end; ++it, ++seen) {
+        const std::string line = "\n" + it->str();
+        EXPECT_TRUE(metrics.find(line + "{") != std::string::npos || metrics.find(line + " ") != std::string::npos) << it->str() << " in " << expr;
+      }
+    }
+  }
+  EXPECT_GT(seen, 10);
+}
 
 TEST_F(LiveSchedulerTest, BindsAPendingPodToANodeWithRoom) {
   sched.live_replace_nodes({node("small", 500), node("big", 2000)});

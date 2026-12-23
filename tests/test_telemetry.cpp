@@ -68,7 +68,7 @@ TEST(DurationHistogramTest, BucketsAreCumulativeAndInclusive) {
 
 TEST(MetricsServerTest, ServesMetricsAndHealth) {
   int calls = 0;
-  MetricsServer server(0, [&] { return "ksim_calls " + std::to_string(++calls) + "\n"; });
+  MetricsServer server("127.0.0.1", 0, [&] { return "ksim_calls " + std::to_string(++calls) + "\n"; });
   httplib::Client client("127.0.0.1", server.bound_port());
   const auto metrics = client.Get("/metrics");
   ASSERT_TRUE(metrics);
@@ -76,5 +76,12 @@ TEST(MetricsServerTest, ServesMetricsAndHealth) {
   EXPECT_EQ(metrics->get_header_value("Content-Type"), "text/plain; version=0.0.4; charset=utf-8");
   EXPECT_EQ(client.Get("/healthz")->status, 200);
   EXPECT_EQ(client.Get("/other")->status, 404);
-  EXPECT_THROW(MetricsServer(server.bound_port(), [] { return ""; }), InputError);
+  EXPECT_THROW(MetricsServer("127.0.0.1", server.bound_port(), [] { return ""; }), InputError);
+}
+
+TEST(MetricsServerTest, ListensOnlyOnItsHost) {
+  MetricsServer server("127.0.0.2", 0, [] { return ""; });
+  EXPECT_TRUE(httplib::Client("127.0.0.2", server.bound_port()).Get("/healthz"));
+  EXPECT_FALSE(httplib::Client("127.0.0.1", server.bound_port()).Get("/healthz"));
+  EXPECT_THROW(MetricsServer("192.0.2.1", 0, [] { return ""; }), InputError);  // not an address of this machine
 }

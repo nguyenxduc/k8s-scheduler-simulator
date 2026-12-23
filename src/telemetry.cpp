@@ -59,7 +59,8 @@ void DurationHistogram::write(std::ostream& out, std::string_view name) const {
   out << name << "_count " << total << '\n';
 }
 
-MetricsServer::MetricsServer(int port, std::function<std::string()> text) : http_(std::make_unique<httplib::Server>()) {
+MetricsServer::MetricsServer(const std::string& host, int port, std::function<std::string()> text)
+    : http_(std::make_unique<httplib::Server>()) {
   http_->Get("/metrics", [text = std::move(text)](const httplib::Request&, httplib::Response& res) {
     res.set_content(text(), "text/plain; version=0.0.4; charset=utf-8");
   });
@@ -69,8 +70,8 @@ MetricsServer::MetricsServer(int port, std::function<std::string()> text) : http
     httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);  // not SO_REUSEPORT, which would share a taken port
 #endif
   });
-  port_ = port == 0 ? http_->bind_to_any_port("127.0.0.1") : (http_->bind_to_port("127.0.0.1", port) ? port : -1);
-  if (port_ < 0) throw InputError("cannot listen on 127.0.0.1:" + std::to_string(port) + " for metrics");
+  port_ = port == 0 ? http_->bind_to_any_port(host) : (http_->bind_to_port(host, port) ? port : -1);
+  if (port_ < 0) throw InputError("cannot listen on " + host + ":" + std::to_string(port) + " for metrics");
   thread_ = std::thread([this] { http_->listen_after_bind(); });
 }
 

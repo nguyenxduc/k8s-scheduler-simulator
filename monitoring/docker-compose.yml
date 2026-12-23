@@ -1,0 +1,27 @@
+# Prometheus and Grafana for `ksim schedule`, both reachable from this machine only:
+#   docker compose -f monitoring/docker-compose.yml up -d
+#   Grafana http://localhost:3001, Prometheus http://localhost:9090
+name: ksim-monitoring
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["127.0.0.1:9090:9090"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    # Docker Desktop defines this name by itself; on Linux it becomes the docker0 bridge address.
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  grafana:
+    image: grafana/grafana:12.1.0
+    ports: ["127.0.0.1:3001:3000"]  # 3000 is `ksim serve`
+    environment:
+      # View only, without a login: no default admin password to change.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/ksim.json
+    volumes:
+      - ./grafana/datasource.yml:/etc/grafana/provisioning/datasources/ksim.yml:ro
+      - ./grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/ksim.yml:ro
+      - ./grafana/ksim.json:/etc/grafana/provisioning/dashboards/ksim.json:ro

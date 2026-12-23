@@ -46,11 +46,11 @@ class DurationHistogram {
   std::atomic<std::int64_t> sum_ns_{0};
 };
 
-// Serves GET /metrics (Prometheus text from `text`) and GET /healthz on 127.0.0.1 until destroyed.
+// Serves GET /metrics (Prometheus text from `text`) and GET /healthz until destroyed.
 class MetricsServer {
  public:
-  // port 0 picks a free one. InputError when the port is taken.
-  MetricsServer(int port, std::function<std::string()> text);
+  // port 0 picks a free one. InputError when it cannot listen there.
+  MetricsServer(const std::string& host, int port, std::function<std::string()> text);
   ~MetricsServer();
   MetricsServer(const MetricsServer&) = delete;
   MetricsServer& operator=(const MetricsServer&) = delete;

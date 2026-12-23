@@ -41,7 +41,8 @@ constexpr const char* kUsage =
     "  ksim serve [--port N] [--host ADDR] [--web-dir DIR] [--kube-proxy URL] [--cluster FILE]\n"
     "             [--strategy FILE]\n"
     "  ksim schedule --api URL [--scheduler-name NAME] [--strategy FILE] [--threads N]\n"
-    "                [--bind-workers N] [--metrics-port N] [--drain-ms N]\n"
+    "                [--bind-workers N] [--metrics-host ADDR] [--metrics-port N]\n"
+    "                [--drain-ms N]\n"
     "  ksim --help\n";
 
 struct UsageError : std::runtime_error {
@@ -219,6 +220,8 @@ int cmd_compare(std::span<const std::string_view> args, std::ostream& out) {
   return 0;
 }
 
+std::string url_host(const std::string& host) { return host.find(':') == std::string::npos ? host : "[" + host + "]"; }  // IPv6
+
 int cmd_serve(std::span<const std::string_view> args, std::ostream& out) {
   const Flags f(args, {"--port", "--host", "--web-dir", "--kube-proxy", "--cluster", "--strategy"}, {});
   ServeOptions o;
@@ -230,7 +233,7 @@ int cmd_serve(std::span<const std::string_view> args, std::ostream& out) {
   o.kube_proxy = f.optional("--kube-proxy");
   o.cluster = f.optional("--cluster").value_or(o.cluster.string());
   o.strategy = f.optional("--strategy").value_or(o.strategy.string());
-  const std::string host = o.host.find(':') == std::string::npos ? o.host : "[" + o.host + "]";  // IPv6
+  const std::string host = url_host(o.host);
   StopSignal signal;
   Server server(std::move(o));
   out << "ksim serve: listening on http://" << host << ':' << server.bound_port() << "/" << std::endl;  // flushed: run() blocks
@@ -267,7 +270,8 @@ class SyncReporter {
 };
 
 int cmd_schedule(std::span<const std::string_view> args, std::ostream& out, std::ostream& err) {
-  const Flags f(args, {"--api", "--scheduler-name", "--strategy", "--threads", "--bind-workers", "--metrics-port", "--drain-ms"}, {});
+  const Flags f(args, {"--api", "--scheduler-name", "--strategy", "--threads", "--bind-workers", "--metrics-host", "--metrics-port",
+                       "--drain-ms"}, {});
   const auto in_range = [&f](const char* name, int fallback, int low, int high) {
     const int v = f.integer<int>(name, fallback);
     if (v < low || v > high) throw UsageError(std::string("flag ") + name + " needs a value between " + std::to_string(low) + " and " + std::to_string(high));
@@ -281,6 +285,8 @@ int cmd_schedule(std::span<const std::string_view> args, std::ostream& out, std:
   if (const auto strategy = f.optional("--strategy")) o.strategy = load_strategy_config(*strategy);
   o.strategy.threads = static_cast<std::uint32_t>(in_range("--threads", static_cast<int>(o.strategy.threads), 1, 256));
   o.bind_workers = static_cast<std::uint32_t>(in_range("--bind-workers", static_cast<int>(o.bind_workers), 1, 256));
+  const std::string metrics_host = f.optional("--metrics-host").value_or("127.0.0.1");
+  if (metrics_host.empty()) throw UsageError("flag --metrics-host needs an address");
   const int metrics_port = in_range("--metrics-port", 9464, 0, 65535);
   const std::chrono::milliseconds drain(in_range("--drain-ms", 5000, 0, 600'000));
 
@@ -288,10 +294,10 @@ int cmd_schedule(std::span<const std::string_view> args, std::ostream& out, std:
   JsonLog log(err);
   KubeBinder binder(api);
   LiveScheduler scheduler(o, [&binder](const BindRequest& r) { return binder.bind(r); }, log);
-  MetricsServer metrics(metrics_port, [&scheduler] { return scheduler.metrics_text(); });
+  MetricsServer metrics(metrics_host, metrics_port, [&scheduler] { return scheduler.metrics_text(); });
   KubeSync sync(scheduler, api);
-  out << "ksim schedule: placing pods with schedulerName " << o.scheduler_name << "; metrics on http://127.0.0.1:" << metrics.bound_port()
-      << "/metrics" << std::endl;
+  out << "ksim schedule: placing pods with schedulerName " << o.scheduler_name << "; metrics on http://" << url_host(metrics_host) << ':'
+      << metrics.bound_port() << "/metrics" << std::endl;
   scheduler.start();
   sync.start();
   SyncReporter reporter(log);

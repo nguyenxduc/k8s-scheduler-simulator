@@ -215,7 +215,8 @@ curl http://127.0.0.1:9464/metrics     # Prometheus text; /healthz answers too
 
 Flags: `--scheduler-name NAME`, `--strategy FILE` (placement and weights; preemption and the
 autoscaler are ignored), `--threads N` (scoring), `--bind-workers N` (default 4),
-`--metrics-port N` (default 9464, on 127.0.0.1), `--drain-ms N` (default 5000).
+`--metrics-host ADDR` and `--metrics-port N` (default 127.0.0.1 and 9464), `--drain-ms N` (default
+5000).
 
 `tools/kind-schedule.sh` shows it end to end on a throwaway `kind` cluster: it applies
 [examples/k8s/cpp-scheduler-demo.yaml](examples/k8s/cpp-scheduler-demo.yaml), checks where
@@ -243,6 +244,26 @@ kubelet's pod limit with an API outage in the middle:
   the pod that no longer fits (`OutOfcpu`). To rule that out, give ksim its own nodes with a taint
   its pods tolerate. For the same reason run one instance per scheduler name; there is no leader
   election.
+
+### Dashboard
+
+[monitoring/](monitoring/) has a Prometheus and a Grafana with a ready dashboard: decisions and
+bindings per second, P50/P99 latency, pods per queue and worker utilization.
+
+```bash
+build/release/apps/ksim schedule --api http://127.0.0.1:8001 --threads 4 &
+docker compose -f monitoring/docker-compose.yml up -d     # Grafana: http://localhost:3001
+kubectl apply -f examples/k8s/cpp-scheduler-demo.yaml
+kubectl scale deploy web --replicas=100                   # something to look at
+docker compose -f monitoring/docker-compose.yml down
+```
+
+![Grafana dashboard while the demo deployment is scaled up and down](docs/img/grafana.png)
+
+That is enough with Docker Desktop. On Linux with plain Docker Engine a container cannot reach the
+host's 127.0.0.1, so add `--metrics-host 172.17.0.1` (the default `docker0` address) to ksim. The
+endpoint has no login, so do not give it a public address. Grafana and Prometheus are published on
+127.0.0.1 only; Grafana is view-only and asks for no login.
 
 ## Run with Docker
 

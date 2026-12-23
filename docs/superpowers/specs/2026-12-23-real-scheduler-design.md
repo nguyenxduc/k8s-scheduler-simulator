@@ -52,7 +52,7 @@ kube-scheduler for system pods.
 ## `ksim schedule`
 
 `ksim schedule --api http://127.0.0.1:8001 [--scheduler-name N] [--strategy FILE] [--threads N]
-[--bind-workers N] [--metrics-port N] [--drain-ms N]`
+[--bind-workers N] [--metrics-host ADDR] [--metrics-port N] [--drain-ms N]`
 
 - Talks to `kubectl proxy`, as the live sync does: ksim never sees a kubeconfig or a token.
 - **The only write is `POST .../pods/{name}/binding`**, only for pods that name this scheduler. The
@@ -66,7 +66,8 @@ kube-scheduler for system pods.
 - Preemption is off: evicting would be a second kind of write.
 - SIGINT and SIGTERM: stop deciding, let queued binds finish within `--drain-ms`, join every
   thread, exit 0. `ksim serve` stops cleanly on the same signals.
-- Logs: one JSON object per line on stderr. `/metrics` (Prometheus text) and `/healthz` on 127.0.0.1.
+- Logs: one JSON object per line on stderr. `/metrics` (Prometheus text) and `/healthz`, on 127.0.0.1
+  unless `--metrics-host` says otherwise. `monitoring/` holds a Prometheus and Grafana for them.
 
 ## Benchmark
 
