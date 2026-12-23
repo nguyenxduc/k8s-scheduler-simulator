@@ -1,0 +1,106 @@
+# Workloads for `ksim schedule`, used by tools/kind-schedule.sh. All of them name cpp-scheduler,
+# so the cluster's own scheduler ignores them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web                       # prefers ssd nodes, may run anywhere
+spec:
+  replicas: 6
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      schedulerName: cpp-scheduler
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              preference:
+                matchExpressions:
+                  - {key: disk, operator: In, values: [ssd]}
+      containers:
+        - name: web
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db                        # may only run on ssd nodes
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: db}
+  template:
+    metadata:
+      labels: {app: db}
+    spec:
+      schedulerName: cpp-scheduler
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: disk, operator: In, values: [ssd]}
+      containers:
+        - name: db
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache                     # never two on one node
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: cache}
+  template:
+    metadata:
+      labels: {app: cache}
+    spec:
+      schedulerName: cpp-scheduler
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: cache}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: cache
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: too-big                   # fits nowhere: stays pending, "no node fits" in the log
+spec:
+  schedulerName: cpp-scheduler
+  containers:
+    - name: c
+      image: registry.k8s.io/pause:3.10
+      resources:
+        requests: {cpu: "1000"}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: not-modelled              # a rule ksim does not know: left pending on purpose
+  labels: {app: not-modelled}
+spec:
+  schedulerName: cpp-scheduler
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels: {app: not-modelled}
+  containers:
+    - name: c
+      image: registry.k8s.io/pause:3.10
