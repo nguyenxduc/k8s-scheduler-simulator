@@ -125,6 +125,7 @@ not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 - Pod anti-affinity is one-directional: a new pod's terms are checked, but the terms of pods already running are not.
 - Preemption is immediate: victims vanish and the preemptor binds in the same instant, with no graceful termination period.
 - The autoscaler adds nodes with no provisioning delay. It buys a node type for a pod only if the type's labels, zones and taints allow that pod, but it ignores anti-affinity. Pods waiting for new nodes retry at once when nodes are added, skipping their backoff.
+- Preemption does not consider a node that is full by pod count (known for synced nodes only): evicting is planned for CPU, memory and GPUs.
 - A preempted or evicted pod restarts from scratch with its full duration.
 - Victim cost is Σ(priority + 1), with negative priorities counted as 0, not kube-scheduler's ordered list of tie-breakers.
 - The run ends when only scale-down checks remain, so an empty tail after the last pod is not billed.
@@ -237,8 +238,11 @@ kubelet's pod limit with an API outage in the middle:
   exit code 0. `ksim serve` stops cleanly on the same signals.
 - **Logs** are one JSON object per line on stderr. **Metrics** cover attempts by result, decision
   and binding latency histograms, pods per queue, and busy time per worker pool.
-- Run one instance per scheduler name. There is no leader election; a second one would only
-  cause refused bindings.
+- **Sharing nodes.** Two schedulers learn of each other's placements only through the watch. If
+  ksim and the cluster's own scheduler fill the same node at the same moment, the kubelet rejects
+  the pod that no longer fits (`OutOfcpu`). To rule that out, give ksim its own nodes with a taint
+  its pods tolerate. For the same reason run one instance per scheduler name; there is no leader
+  election.
 
 ## Run with Docker
 
