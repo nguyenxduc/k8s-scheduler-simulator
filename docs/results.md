@@ -9,7 +9,7 @@ Every number in the README comes from this file. Each section gives the command 
 - Compiler: c++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0; cmake version 3.28.3
 - Build: `cmake --preset release && cmake --build --preset release` (Release, `-O3`). Below, `ksim` is `build/release/apps/ksim` and `ksim_bench` is `build/release/bench/ksim_bench`.
 
-Wall-clock numbers vary between runs by roughly ±10% on this machine. Simulation results (everything except wall-clock and decision-time fields) are deterministic: the 1M-pod run gave an identical summary on two separate runs.
+Wall-clock numbers vary between runs by roughly ±10% on this machine. Simulation results (everything except wall-clock and decision-time fields) are deterministic: the 1M-pod run gave an identical summary on three separate runs, the last one after the engine changes described below.
 
 ## Strategy comparison: synthetic trace
 
@@ -114,7 +114,7 @@ Two threads double the throughput at both sizes. On 5,000 nodes 8 threads reach 
 
 ## Scale run: 1M pods on 10,000 nodes
 
-Measured before the node columns and plugin framework; not repeated since.
+Measured at commit `96b177b`, once, on a desktop with light use at the same time.
 
 ```
 ksim gen --pods 1000000 --rate-per-s 2000 --mean-duration-ms 15000 --out data/1m.csv
@@ -138,15 +138,17 @@ nodes_added: 0
 nodes_removed: 0
 cost_dollars: 354.6094444444445
 sim_end_ms: 638297
-wall_total_ms: 1.03271e+06
-decision_us_p50: 270
-decision_us_p99: 2686
-run wall=959.68s maxrss=672204KB
+wall_total_ms: 537183
+decision_us_p50: 67
+decision_us_p99: 3342
+run wall=524.26s maxrss=807048KB
 ```
 
-Targets were < 5 minutes wall and < 1 ms decision p99. **Both were missed:** 960 s wall and 2.7 ms p99. This run was not profiled. The likely cost is retries rather than single decisions: each cluster change sends unschedulable pods back through filtering, and each failed high-priority pod searches all 10,000 nodes for preemption victims (17,202 evictions). One clean decision on 10,000 nodes takes 51 µs at 8 threads (`BM_ScheduleOne` above).
+Targets were < 5 minutes wall and < 1 ms decision p99. **Both were missed:** 524 s wall and 3.3 ms p99. This run was not profiled. The likely cost is retries rather than single decisions: each cluster change sends unschedulable pods back through filtering, and each failed high-priority pod searches all 10,000 nodes for preemption victims (17,202 evictions). One clean decision on 10,000 nodes takes 51 µs at 8 threads (`BM_ScheduleOne` above).
 
-`wall_total_ms` (the simulator's own steady_clock) reads 1,033 s, longer than the 960 s the OS measured for the whole process, which is impossible. This is likely WSL2 clock drift under load, so the OS figure is the one quoted.
+**Compared with the first measurement,** before the node columns and the plugin framework: 960 s wall, p50 270 µs, p99 2.7 ms, 672 MB. The run is now 1.8 times as fast and the median decision 4 times, but p99 is worse and memory is up by a fifth. The simulated outcome (every line above from `pods_total` to `sim_end_ms`) is identical.
+
+`wall_total_ms` (the simulator's own steady_clock) reads 537 s, longer than the 524 s the OS measured for the whole process, which is impossible. This is likely WSL2 clock drift under load, so the OS figure is the one quoted.
 
 ## Derived figures quoted in the README
 
@@ -163,7 +165,7 @@ Rounded or computed from the raw numbers above:
 | first-fit 20% cheaper than kube-default on the real trace | (13947.57 − 11192.90) / 13947.57 |
 | parallel score 3.7× at 8 threads | 191 µs / 51.3 µs (`BM_ScheduleOne`) |
 | 9,500 to 34,800 pods/s on 5,000 nodes (3.7×) | 34835 / 9542, throughput table |
-| scale run 960 s, p99 2.7 ms | `run wall=959.68s`, `decision_us_p99: 2686` |
+| scale run 524 s, p99 3.3 ms | `run wall=524.26s`, `decision_us_p99: 3342` |
 
 ## Real scheduling end-to-end (kind)
 

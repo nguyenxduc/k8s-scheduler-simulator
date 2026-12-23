@@ -2,18 +2,38 @@
 
 [![CI](https://github.com/nguyenxduc/k8s-scheduler-simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/nguyenxduc/k8s-scheduler-simulator/actions/workflows/ci.yml)
 
-`ksim` replays a stream of pods against a cluster of nodes and decides where each pod runs,
-the way `kube-scheduler` does: queue, filter, score, bind, preempt when full, and scale the
-cluster up and down. It is a deterministic discrete-event simulator, so the same trace and
-config always give the same result, for any thread count. Strategies are pluggable, so a
-greedy heuristic and an exact dynamic-programming solver can be run on the same workload
-and compared on cost, utilization, waiting time and decision latency. It replays synthetic
-traces and real Alibaba cluster data, up to 1 million pods on 10,000 nodes. A local web UI
-(`ksim serve`) explains each decision per node and plugin, follows a real cluster through
-`kubectl proxy`, and runs strategy comparisons in the browser. The same engine also runs as a
-real secondary scheduler (`ksim schedule`) that binds pods on a live cluster.
+`ksim` decides which node each pod runs on, the way `kube-scheduler` does: queue, filter, score
+and bind. One C++ engine runs in three modes:
+
+| Mode | Command | What it does |
+|---|---|---|
+| **Simulator** | `ksim run`, `ksim compare` | Replays a trace of pods over simulated time, with preemption, node failures and autoscaling, and compares strategies on cost, utilization, waiting time and decision latency |
+| **[Web UI](#web-ui)** | `ksim serve` | Shows why each node was chosen or refused, plugin by plugin; follows a real cluster read-only; runs comparisons in the browser |
+| **[Real scheduler](#run-as-a-real-scheduler)** | `ksim schedule` | Binds pods on a live cluster as a secondary scheduler (it never evicts), with Prometheus metrics and a [Grafana dashboard](#dashboard) |
+
+- **Algorithms you can swap and compare:** greedy vs knapsack-DP preemption, greedy vs DP
+  autoscaling, segment-tree vs linear node search, spreading vs packing.
+- **Multithreaded:** a hand-written thread pool filters and scores nodes in parallel, 3.7× the
+  throughput on 8 threads with 5,000 nodes. A second pool binds pods without blocking decisions.
+- **Deterministic:** the same trace and config give the same simulation, for any thread count.
+- **Real data and scale:** replays an Alibaba cluster trace, and synthetic traces up to 1 million
+  pods on 10,000 nodes.
 
 Every number below comes from a command listed in [docs/results.md](docs/results.md).
+
+## Try it
+
+With Docker only:
+
+```bash
+docker build -t ksim .
+docker run --rm ksim                                               # compare four strategies
+docker run --rm -p 127.0.0.1:3000:3000 ksim serve --host 0.0.0.0   # web UI at http://localhost:3000
+```
+
+In the web UI, pick a **Demo scenario** in the Playground, press **Load scenario** and follow its
+note. To build from source see [Quick start](#quick-start); for more Docker options see
+[Run with Docker](#run-with-docker).
 
 ## Architecture
 
@@ -90,7 +110,7 @@ never takes a scoring thread.
 | Algorithm | Problem it solves | Cost | Measured |
 |---|---|---|---|
 | **Segment tree** over node free CPU/memory (max per range) | "First node this pod fits on" without scanning every node | O(log n) update; a query skips every range whose max free is too small | 46.5 ns vs 1,511 ns for a linear scan on 10,000 nodes |
-| **Min-heap event queue**, ordered by (time, event type, sequence) | Discrete-event time: jump between events instead of ticking; same-millisecond events in a fixed order, so runs are reproducible | O(log n) per event | the 1M-pod run gave an identical summary on two separate runs |
+| **Min-heap event queue**, ordered by (time, event type, sequence) | Discrete-event time: jump between events instead of ticking; same-millisecond events in a fixed order, so runs are reproducible | O(log n) per event | the 1M-pod run gave an identical summary on three separate runs |
 | **Greedy preemption** (kube-scheduler's heuristic: evict lowest priority first, then reprieve) | Make room for a high-priority pod | O(k log k), k pods on the node | 137 ns per node with 8 victims |
 | **0/1 knapsack DP** (min-cost cover of missing CPU, memory and GPUs) | The cheapest set of victims, where cost = Σ(priority + 1) | O(k · CPU units · memory units) | 8 victims: 7.5% cheaper than greedy (267.9 vs 289.7) but 48 µs vs 137 ns. 110 victims: the default 100m / 256 MiB grid loses to greedy (1,012.8 vs 999.8) because rounding wastes capacity; a 10m / 64 MiB grid is 10.1% cheaper than greedy (898.4) at 59 ms |
 | **First-fit decreasing** bin packing | Place a batch largest-first (`ffd-batch`), verify autoscaler plans | O(n · bins) | 16 items: 7.03 bins in 0.50 µs |
@@ -115,8 +135,8 @@ saves. This measures decisions only; on a real cluster the API server sets the p
 
 ![Throughput and decision latency by thread count](docs/img/scaling.png)
 
-**Scale:** 1,000,000 pods on 10,000 nodes with 8 threads took 960 s, with decision latency
-p50 270 µs and p99 2.7 ms. With 8 threads, filter and score use the parallel range scan,
+**Scale:** 1,000,000 pods on 10,000 nodes with 8 threads took 524 s, with decision latency
+p50 67 µs and p99 3.3 ms. With 8 threads, filter and score use the parallel range scan,
 not the segment tree. Both missed the targets (< 5 min, < 1 ms p99). See
 [docs/results.md](docs/results.md) for the likely cause.
 
