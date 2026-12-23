@@ -11,7 +11,7 @@ namespace ksim {
 std::int64_t permille(std::int64_t part, std::int64_t whole) { return whole == 0 ? 0 : part * 1000 / whole; }
 
 std::int64_t dominant_share_permille(Resources item, Resources reference) {
-  return std::max(permille(item.cpu_m, reference.cpu_m), permille(item.mem_mib, reference.mem_mib));
+  return std::max({permille(item.cpu_m, reference.cpu_m), permille(item.mem_mib, reference.mem_mib), permille(item.gpu, reference.gpu)});
 }
 
 std::uint32_t ffd_bin_count(std::span<const Resources> items, Resources bin) {

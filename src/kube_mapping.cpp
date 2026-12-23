@@ -110,6 +110,11 @@ Resources parse_resources(const json& r, bool round_up) {
   };
   if (const auto* c = get("cpu")) out.cpu_m = parse_cpu_millis(*c);
   if (const auto* m = get("memory")) out.mem_mib = parse_mem_mib(*m, round_up);
+  if (const auto* g = get("nvidia.com/gpu")) {
+    const std::int64_t millis = parse_cpu_millis(*g);
+    if (millis % 1000 != 0) throw InputError("resource nvidia.com/gpu must be a whole number, got '" + *g + "'");
+    out.gpu = millis / 1000;
+  }
   return out;
 }
 
@@ -266,9 +271,9 @@ KubePod map_pod(const json& obj) {
       } else {
         r += sidecars;
       }
-      init_max = {std::max(init_max.cpu_m, r.cpu_m), std::max(init_max.mem_mib, r.mem_mib)};
+      init_max = max_each(init_max, r);
     }
-    p.pod.requests = {std::max(sum.cpu_m, init_max.cpu_m), std::max(sum.mem_mib, init_max.mem_mib)};
+    p.pod.requests = max_each(sum, init_max);
 
     for (const auto& t : objects(spec, "tolerations")) {
       const std::string key = str(t, "key"), effect = str(t, "effect");

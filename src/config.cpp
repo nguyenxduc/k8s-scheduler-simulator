@@ -111,11 +111,14 @@ ClusterConfig parse_cluster_config(std::string_view text, std::string_view sourc
     type.name = get_or<std::string>(t, "name", "", source);
     if (type.name.empty()) fail(source, "node type needs a 'name'");
     if (!names.insert(type.name).second) fail(source, "duplicate node type '" + type.name + "'");
-    type.allocatable = {get_or<std::int64_t>(t, "cpu_m", 0, source), get_or<std::int64_t>(t, "mem_mib", 0, source)};
+    type.allocatable = {get_or<std::int64_t>(t, "cpu_m", 0, source), get_or<std::int64_t>(t, "mem_mib", 0, source),
+                        get_or<std::int64_t>(t, "gpu", 0, source)};
     require_positive(type.allocatable.cpu_m, "cpu_m", source);
     require_positive(type.allocatable.mem_mib, "mem_mib", source);
     require_at_most(type.allocatable.cpu_m, kMaxResource, "cpu_m", source);
     require_at_most(type.allocatable.mem_mib, kMaxResource, "mem_mib", source);
+    if (type.allocatable.gpu < 0) fail(source, "field 'gpu' must not be negative");
+    require_at_most(type.allocatable.gpu, kMaxResource, "gpu", source);
     type.hourly_cost_cents = get_or<std::int64_t>(t, "hourly_cost_cents", 0, source);
     if (type.hourly_cost_cents < 0) fail(source, "field 'hourly_cost_cents' must not be negative");
     require_at_most(type.hourly_cost_cents, kMaxCount, "hourly_cost_cents", source);

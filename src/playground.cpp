@@ -25,7 +25,7 @@ const char* origin_name(Origin o) { return o == Origin::Local ? "local" : "live"
 
 void check_resources(Resources r, const std::string& what) {
   auto ok = [](std::int64_t v) { return v >= 0 && v <= kMaxResource; };
-  if (!ok(r.cpu_m) || !ok(r.mem_mib)) fail(what + ": cpu_m and mem_mib must be between 0 and " + std::to_string(kMaxResource));
+  if (!ok(r.cpu_m) || !ok(r.mem_mib) || !ok(r.gpu)) fail(what + ": cpu_m, mem_mib and gpu must be between 0 and " + std::to_string(kMaxResource));
 }
 
 void check_price(std::optional<std::int64_t> cents) {
@@ -45,7 +45,7 @@ void check_pod(const Pod& pod) {
 
 // ---- JSON out ----
 
-json resources_json(Resources r) { return {{"cpu_m", r.cpu_m}, {"mem_mib", r.mem_mib}}; }
+json resources_json(Resources r) { return {{"cpu_m", r.cpu_m}, {"mem_mib", r.mem_mib}, {"gpu", r.gpu}}; }
 
 json kv_list_json(const std::vector<KeyValue>& kvs) {
   json a = json::array();
@@ -143,7 +143,9 @@ std::vector<KeyValue> as_kv_list(const json& j, const std::string& what) {
 }
 
 Resources as_resources(const json& j, const std::string& what) {
-  return {as_int(member(j, "cpu_m", what), what + ".cpu_m", 0, kMaxResource), as_int(member(j, "mem_mib", what), what + ".mem_mib", 0, kMaxResource)};
+  Resources r{as_int(member(j, "cpu_m", what), what + ".cpu_m", 0, kMaxResource), as_int(member(j, "mem_mib", what), what + ".mem_mib", 0, kMaxResource)};
+  if (const auto g = j.find("gpu"); g != j.end()) r.gpu = as_int(*g, what + ".gpu", 0, kMaxResource);  // absent in older snapshots
+  return r;
 }
 
 struct NodeIn {

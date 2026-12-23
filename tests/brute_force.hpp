@@ -77,13 +77,14 @@ inline std::int64_t brute_force_min_cover_cost(std::span<const NodeType> types, 
   std::vector<std::int64_t> k(types.size(), 0);
   std::int64_t best = -1;
   while (true) {
-    std::int64_t c = 0, m = 0, cost = 0;
+    std::int64_t c = 0, m = 0, g = 0, cost = 0;
     for (std::size_t t = 0; t < types.size(); ++t) {
       c += k[t] * (types[t].allocatable.cpu_m / dp.autoscale_cpu_unit_m);
       m += k[t] * (types[t].allocatable.mem_mib / dp.autoscale_mem_unit_mib);
+      g += k[t] * types[t].allocatable.gpu;
       cost += k[t] * types[t].hourly_cost_cents;
     }
-    if (c >= need_c && m >= need_m && (best < 0 || cost < best)) best = cost;
+    if (c >= need_c && m >= need_m && g >= demand.gpu && (best < 0 || cost < best)) best = cost;
     std::size_t t = 0;  // odometer increment over 0..8 per type
     while (t < k.size() && ++k[t] > 8) k[t++] = 0;
     if (t == k.size()) return best;

@@ -20,7 +20,7 @@ namespace {
 std::int64_t best_fit_left(const ClusterState& state, const Pod& pod, NodeId n) {
   const Node& node = state.node(n);
   const Resources after = state.free(n) - pod.requests;
-  return std::max(permille(after.cpu_m, node.allocatable.cpu_m), permille(after.mem_mib, node.allocatable.mem_mib));
+  return dominant_share_permille(after, node.allocatable);
 }
 
 // Every field the filters, scores and preemption read from the incoming pod.
@@ -29,7 +29,10 @@ bool same_scheduling_inputs(const Pod& a, const Pod& b) {
          a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
 }
 
-std::string res_text(Resources r) { return std::to_string(r.cpu_m) + "m CPU / " + std::to_string(r.mem_mib) + "Mi"; }
+std::string res_text(Resources r, bool with_gpu) {
+  std::string s = std::to_string(r.cpu_m) + "m CPU / " + std::to_string(r.mem_mib) + "Mi";
+  return with_gpu ? s + " / " + std::to_string(r.gpu) + " GPU" : s;
+}
 
 }  // namespace
 
@@ -50,10 +53,7 @@ std::vector<ScheduleResult> Scheduler::schedule_batch(std::span<const PodId> pod
     // First-fit decreasing over the whole batch: big pods first leave fewer unusable holes.
     // Priority still comes first, so a big low-priority pod never jumps a high-priority one.
     Resources reference;
-    for (const NodeType& t : state_.types()) {
-      reference.cpu_m = std::max(reference.cpu_m, t.allocatable.cpu_m);
-      reference.mem_mib = std::max(reference.mem_mib, t.allocatable.mem_mib);
-    }
+    for (const NodeType& t : state_.types()) reference = max_each(reference, t.allocatable);
     auto share = [&](const Pod& p) { return dominant_share_permille(p.requests, reference); };
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
       const Pod& pa = state_.pod(pods[a]);
@@ -237,7 +237,7 @@ Explanation Scheduler::explain(PodId pod_id) const {
     add("NodeUnschedulable", filter_node_unschedulable(state_, pod, n), "node is cordoned");
 
     add("NodeResourcesFit", filter_resources_fit(state_, pod, n),
-        "needs " + res_text(pod.requests) + ", free " + res_text(state_.free(n)));
+        "needs " + res_text(pod.requests, pod.requests.gpu > 0) + ", free " + res_text(state_.free(n), pod.requests.gpu > 0));
 
     const auto missing = first_missing_label(state_, pod, n);
     add("NodeSelector", !missing, missing ? "label " + missing->key + "=" + missing->value + " missing" : "");

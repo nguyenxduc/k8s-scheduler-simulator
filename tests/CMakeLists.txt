@@ -17,6 +17,7 @@ add_executable(ksim_tests
   test_packing.cpp
   test_thread_pool.cpp
   test_task_pool.cpp
+  test_gpu.cpp
   test_autoscaler.cpp
   test_explain.cpp
   test_kube_mapping.cpp

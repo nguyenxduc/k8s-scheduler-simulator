@@ -36,7 +36,7 @@ NodeId ClusterState::add_node(std::uint32_t type_index, SimTime now) {
   total_allocatable_ += node.allocatable;
   nodes_.push_back(std::move(node));
   ++alive_count_;
-  notify(nodes_.back().id);
+  changed(nodes_.back().id);
   return nodes_.back().id;
 }
 
@@ -57,7 +57,7 @@ NodeId ClusterState::add_node(const NodeSpec& spec, SimTime now) {
   total_allocatable_ += node.allocatable;
   nodes_.push_back(std::move(node));
   ++alive_count_;
-  notify(nodes_.back().id);
+  changed(nodes_.back().id);
   return nodes_.back().id;
 }
 
@@ -73,7 +73,7 @@ void ClusterState::update_node(NodeId id, const NodeSpec& spec) {
   if (node.alive) total_allocatable_ += node.allocatable;
   for (PodId p : node.pods) index_pod(pods_[p], id, +1);
   ++node.generation;
-  notify(id);
+  changed(id);
 }
 
 PodId ClusterState::add_pod(Pod pod) {
@@ -99,7 +99,7 @@ void ClusterState::bind(PodId pod_id, NodeId node_id, SimTime now, bool force) {
   node.pods.push_back(pod_id);
   ++node.generation;
   index_pod(pod, node_id, +1);
-  notify(node_id);
+  changed(node_id);
 }
 
 void ClusterState::release(PodId pod_id) {
@@ -116,7 +116,7 @@ void ClusterState::release(PodId pod_id) {
   ++node.generation;
   index_pod(pod, node_id, -1);
   pod.node.reset();
-  notify(node_id);
+  changed(node_id);
 }
 
 void ClusterState::unbind(PodId pod_id) {
@@ -152,7 +152,7 @@ std::vector<PodId> ClusterState::fail_node(NodeId node_id, SimTime now) {
   total_allocatable_ -= node.allocatable;
   node.removed_ms = now;
   --alive_count_;
-  notify(node_id);
+  changed(node_id);
   return evicted;
 }
 
@@ -165,7 +165,7 @@ void ClusterState::remove_node(NodeId node_id, SimTime now) {
   node.removed_ms = now;
   --alive_count_;
   total_allocatable_ -= node.allocatable;
-  notify(node_id);
+  changed(node_id);
 }
 
 std::optional<NodeId> ClusterState::find_node(std::string_view name) const {
@@ -206,12 +206,34 @@ void ClusterState::index_pod(const Pod& pod, NodeId node_id, int delta) {
   }
 }
 
-void ClusterState::notify(NodeId node_id) const {
+void ClusterState::changed(NodeId node_id) {
+  NodeColumns& c = columns_;
+  if (node_id >= c.available.size()) {
+    const std::size_t n = nodes_.size();
+    for (auto* column : {&c.free_cpu, &c.free_mem, &c.free_gpu, &c.cap_cpu, &c.cap_mem}) column->resize(n);
+    c.available.resize(n);
+    c.tainted.resize(n);
+  }
+  const Node& node = nodes_[node_id];
+  const Resources free = node.allocatable - node.allocated;
+  c.free_cpu[node_id] = free.cpu_m;
+  c.free_mem[node_id] = free.mem_mib;
+  c.free_gpu[node_id] = free.gpu;
+  c.cap_cpu[node_id] = node.allocatable.cpu_m;
+  c.cap_mem[node_id] = node.allocatable.mem_mib;
+  c.available[node_id] = node.alive && node.schedulable ? 1 : 0;
+  c.tainted[node_id] = node.taints.empty() ? 0 : 1;
   if (listener_) listener_(node_id);
 }
 
 std::optional<std::string> ClusterState::check_invariants() const {
   for (const Node& node : nodes_) {
+    const NodeId n = node.id;
+    if (node.allocatable - node.allocated != Resources{columns_.free_cpu[n], columns_.free_mem[n], columns_.free_gpu[n]} ||
+        node.allocatable.cpu_m != columns_.cap_cpu[n] || node.allocatable.mem_mib != columns_.cap_mem[n] ||
+        (node.alive && node.schedulable) != (columns_.available[n] != 0) || node.taints.empty() != (columns_.tainted[n] == 0)) {
+      return "node " + node.name + " does not match its columns";
+    }
     if (!node.alive) {
       if (!node.pods.empty()) return "dead node " + node.name + " still has pods";
       continue;

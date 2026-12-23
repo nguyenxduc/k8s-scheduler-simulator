@@ -141,6 +141,7 @@ NodeSpec node_spec(const json& b) {
   spec.name = as_string(required(b, "name", "node"), "name");
   spec.allocatable = {as_int(required(b, "cpu_m", "node"), "cpu_m", 0, kMaxResource),
                       as_int(required(b, "mem_mib", "node"), "mem_mib", 0, kMaxResource)};
+  if (const json* f = field(b, "gpu")) spec.allocatable.gpu = as_int(*f, "gpu", 0, kMaxResource);
   if (const json* f = field(b, "labels")) spec.labels = as_labels(*f, "labels");
   if (const json* f = field(b, "taints")) spec.taints = as_kv_list(*f, "taints");
   return spec;
@@ -150,6 +151,7 @@ Pod pod_spec(const json& b) {
   Pod pod;
   pod.requests = {as_int(required(b, "cpu_m", "pod"), "cpu_m", 0, kMaxResource),
                   as_int(required(b, "mem_mib", "pod"), "mem_mib", 0, kMaxResource)};
+  if (const json* f = field(b, "gpu")) pod.requests.gpu = as_int(*f, "gpu", 0, kMaxResource);
   if (const json* f = field(b, "priority")) pod.priority = static_cast<std::int32_t>(as_int(*f, "priority", INT32_MIN, INT32_MAX));
   if (const json* f = field(b, "labels")) pod.labels = as_labels(*f, "labels");
   if (const json* f = field(b, "node_selector")) pod.node_selector = as_labels(*f, "node_selector");

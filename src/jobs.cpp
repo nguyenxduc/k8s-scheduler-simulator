@@ -51,7 +51,8 @@ std::string JobRunner::start(SimulateRequest request, const Playground& playgrou
       if (!n.at("schedulable").get<bool>()) continue;
       NodeType t;
       t.name = n.at("name").get<std::string>();
-      t.allocatable = {n.at("allocatable").at("cpu_m").get<std::int64_t>(), n.at("allocatable").at("mem_mib").get<std::int64_t>()};
+      t.allocatable = {n.at("allocatable").at("cpu_m").get<std::int64_t>(), n.at("allocatable").at("mem_mib").get<std::int64_t>(),
+                       n.at("allocatable").at("gpu").get<std::int64_t>()};
       t.labels = labels_of(n.at("labels"));
       for (const auto& kv : n.at("taints")) t.taints.push_back({kv.at("key").get<std::string>(), kv.at("value").get<std::string>()});
       if (n.at("hourly_cost_cents").is_null()) {

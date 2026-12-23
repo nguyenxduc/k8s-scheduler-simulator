@@ -12,6 +12,21 @@
 
 namespace ksim {
 
+// What the filters and scores read for every node on every decision, one contiguous array per
+// field (structure of arrays): a scan of the cluster then touches a few bytes per node instead
+// of pulling each whole Node through the cache.
+struct NodeColumns {
+  std::vector<std::int64_t> free_cpu, free_mem, free_gpu;
+  std::vector<std::int64_t> cap_cpu, cap_mem;  // allocatable
+  std::vector<std::uint8_t> available;         // alive and schedulable
+  std::vector<std::uint8_t> tainted;           // has at least one taint
+
+  // available, and `need` fits in what is free
+  bool fits(NodeId n, Resources need) const {
+    return available[n] != 0 && need.cpu_m <= free_cpu[n] && need.mem_mib <= free_mem[n] && need.gpu <= free_gpu[n];
+  }
+};
+
 // The single source of truth for nodes and pods. Every mutation keeps node allocation,
 // pod placement and the anti-affinity index consistent; check_invariants() verifies it.
 class ClusterState {
@@ -48,6 +63,7 @@ class ClusterState {
                                    const KeyValue& label) const;
 
   const Node& node(NodeId id) const { return nodes_.at(id); }
+  const NodeColumns& columns() const { return columns_; }  // indexed by NodeId
   const Pod& pod(PodId id) const { return pods_.at(id); }
   std::size_t node_count() const { return nodes_.size(); }
   std::size_t pod_count() const { return pods_.size(); }
@@ -67,11 +83,12 @@ class ClusterState {
  private:
   void release(PodId pod);  // removes a running pod from its node
   void index_pod(const Pod& pod, NodeId node, int delta);
-  void notify(NodeId node) const;
+  void changed(NodeId node);  // every node mutation ends here: refreshes columns_, then the listener
 
   std::vector<NodeType> types_;
   std::vector<std::uint32_t> added_per_type_;
   std::vector<Node> nodes_;
+  NodeColumns columns_;  // derived from nodes_
   std::vector<Pod> pods_;
   std::uint32_t alive_count_ = 0;
   std::size_t running_count_ = 0;

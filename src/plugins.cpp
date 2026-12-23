@@ -5,12 +5,12 @@
 namespace ksim {
 
 bool filter_resources_fit(const ClusterState& state, const Pod& pod, NodeId node) {
-  return fits_in(pod.requests, state.free(node));
+  const NodeColumns& c = state.columns();
+  return fits_in(pod.requests, {c.free_cpu[node], c.free_mem[node], c.free_gpu[node]});
 }
 
 bool filter_node_unschedulable(const ClusterState& state, const Pod&, NodeId node) {
-  const Node& n = state.node(node);
-  return n.alive && n.schedulable;
+  return state.columns().available[node] != 0;
 }
 
 std::optional<KeyValue> first_missing_label(const ClusterState& state, const Pod& pod, NodeId node) {
@@ -27,6 +27,7 @@ bool filter_node_selector(const ClusterState& state, const Pod& pod, NodeId node
 }
 
 std::optional<KeyValue> first_untolerated_taint(const ClusterState& state, const Pod& pod, NodeId node) {
+  if (state.columns().tainted[node] == 0) return std::nullopt;
   for (const KeyValue& taint : state.node(node).taints) {
     const bool tolerated = std::any_of(pod.tolerations.begin(), pod.tolerations.end(), [&](const KeyValue& t) {
       return t.key == "*" || (t.key == taint.key && (t.value == "*" || t.value == taint.value));
@@ -59,7 +60,8 @@ bool passes_all_filters(const ClusterState& state, const Pod& pod, NodeId node) 
 
 namespace {
 
-// Percent of each resource used after placing the pod; nullopt for a resource the node has
+// Percent of CPU and memory used after placing the pod (GPUs do not score, as in kube-scheduler's
+// defaults); nullopt for a resource the node has
 // none of. kube-scheduler skips such a resource when scoring rather than dividing by zero.
 struct UsedPercent {
   std::optional<std::int64_t> cpu;
@@ -67,10 +69,10 @@ struct UsedPercent {
 };
 
 UsedPercent used_percent(const ClusterState& state, const Pod& pod, NodeId node) {
-  const Node& n = state.node(node);
-  const Resources used = n.allocated + pod.requests;
+  const NodeColumns& c = state.columns();
+  const std::int64_t cpu = c.cap_cpu[node], mem = c.cap_mem[node];
   auto pct = [](std::int64_t u, std::int64_t cap) { return cap == 0 ? std::nullopt : std::optional(u * 100 / cap); };
-  return {pct(used.cpu_m, n.allocatable.cpu_m), pct(used.mem_mib, n.allocatable.mem_mib)};
+  return {pct(cpu - c.free_cpu[node] + pod.requests.cpu_m, cpu), pct(mem - c.free_mem[node] + pod.requests.mem_mib, mem)};
 }
 
 // Mean of f over the scorable resources; 0 when there are none (as kube-scheduler).

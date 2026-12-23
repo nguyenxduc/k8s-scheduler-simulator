@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -21,18 +22,28 @@ inline constexpr SimTime kMaxTimeMs = SimTime{1} << 41;
 struct Resources {
   std::int64_t cpu_m = 0;    // millicores
   std::int64_t mem_mib = 0;  // MiB
+  std::int64_t gpu = 0;      // whole devices (nvidia.com/gpu)
 
   friend bool operator==(const Resources&, const Resources&) = default;
 };
 
-inline Resources operator+(Resources a, Resources b) { return {a.cpu_m + b.cpu_m, a.mem_mib + b.mem_mib}; }
-inline Resources operator-(Resources a, Resources b) { return {a.cpu_m - b.cpu_m, a.mem_mib - b.mem_mib}; }
+inline Resources operator+(Resources a, Resources b) {
+  return {a.cpu_m + b.cpu_m, a.mem_mib + b.mem_mib, a.gpu + b.gpu};
+}
+inline Resources operator-(Resources a, Resources b) {
+  return {a.cpu_m - b.cpu_m, a.mem_mib - b.mem_mib, a.gpu - b.gpu};
+}
 inline Resources& operator+=(Resources& a, Resources b) { return a = a + b; }
 inline Resources& operator-=(Resources& a, Resources b) { return a = a - b; }
 
 // True when `need` fits in `available` in every dimension.
 inline bool fits_in(Resources need, Resources available) {
-  return need.cpu_m <= available.cpu_m && need.mem_mib <= available.mem_mib;
+  return need.cpu_m <= available.cpu_m && need.mem_mib <= available.mem_mib && need.gpu <= available.gpu;
+}
+
+// The larger amount in each dimension on its own.
+inline Resources max_each(Resources a, Resources b) {
+  return {std::max(a.cpu_m, b.cpu_m), std::max(a.mem_mib, b.mem_mib), std::max(a.gpu, b.gpu)};
 }
 
 struct KeyValue {

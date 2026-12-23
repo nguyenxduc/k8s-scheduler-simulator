@@ -9,8 +9,6 @@ namespace ksim {
 
 namespace {
 
-bool available(const Node& n) { return n.alive && n.schedulable; }
-
 class LinearSearch final : public NodeSearch {
  public:
   explicit LinearSearch(const ClusterState& state) : state_(state) {}
@@ -18,8 +16,9 @@ class LinearSearch final : public NodeSearch {
   void update(NodeId) override {}  // reads state directly; nothing cached
 
   void for_each_fit(Resources req, const std::function<bool(NodeId)>& visit) const override {
+    const NodeColumns& columns = state_.columns();
     for (NodeId n = 0; n < state_.node_count(); ++n) {
-      if (available(state_.node(n)) && fits_in(req, state_.free(n)) && !visit(n)) return;
+      if (columns.fits(n, req) && !visit(n)) return;
     }
   }
 
@@ -27,11 +26,10 @@ class LinearSearch final : public NodeSearch {
   const ClusterState& state_;
 };
 
-// Segment tree over node ids. Each tree node stores the max free CPU and the max free
-// memory in its range, so a query skips any range where no node can have enough of either
-// resource. On a busy cluster most ranges are skipped, which turns an O(n) scan into
-// roughly O(log n) per hit. The two maxima may come from different nodes, so a range can
-// pass the check and still hold no node that fits both; leaves are therefore checked exactly.
+// Segment tree over node ids. Each tree node stores the max free CPU, memory and GPUs in its
+// range, so a query skips any range where no node can have enough of one of them. On a busy cluster most ranges are skipped, which turns an O(n) scan into
+// roughly O(log n) per hit. The maxima may come from different nodes, so a range can
+// pass the check and still hold no node that fits all; leaves are therefore checked exactly.
 class SegTreeSearch final : public NodeSearch {
  public:
   explicit SegTreeSearch(const ClusterState& state) : state_(state) { rebuild(capacity_for(state.node_count())); }
@@ -61,29 +59,32 @@ class SegTreeSearch final : public NodeSearch {
     capacity_ = capacity;
     cpu_.assign(2 * capacity_, -1);
     mem_.assign(2 * capacity_, -1);
+    gpu_.assign(2 * capacity_, -1);
     for (NodeId n = 0; n < state_.node_count(); ++n) set_leaf(capacity_ + n, n);
     for (std::size_t i = capacity_ - 1; i >= 1; --i) pull(i);
   }
 
   void set_leaf(std::size_t i, NodeId node) {
-    if (node < state_.node_count() && available(state_.node(node))) {
+    if (node < state_.node_count() && state_.columns().available[node] != 0) {
       const Resources f = state_.free(node);
       cpu_[i] = f.cpu_m;
       mem_[i] = f.mem_mib;
+      gpu_[i] = f.gpu;
     } else {
-      cpu_[i] = mem_[i] = -1;  // dead or not yet created: never matches
+      cpu_[i] = mem_[i] = gpu_[i] = -1;  // dead or not yet created: never matches
     }
   }
 
   void pull(std::size_t i) {
     cpu_[i] = std::max(cpu_[2 * i], cpu_[2 * i + 1]);
     mem_[i] = std::max(mem_[2 * i], mem_[2 * i + 1]);
+    gpu_[i] = std::max(gpu_[2 * i], gpu_[2 * i + 1]);
   }
 
   // Returns false when the visitor asked to stop.
   bool descend(std::size_t i, Resources req, const std::function<bool(NodeId)>& visit) const {
-    if (cpu_[i] < req.cpu_m || mem_[i] < req.mem_mib) return true;  // prune
-    if (i >= capacity_) return visit(static_cast<NodeId>(i - capacity_));  // leaf: both dims checked above
+    if (cpu_[i] < req.cpu_m || mem_[i] < req.mem_mib || gpu_[i] < req.gpu) return true;  // prune
+    if (i >= capacity_) return visit(static_cast<NodeId>(i - capacity_));  // leaf: every dimension checked above
     return descend(2 * i, req, visit) && descend(2 * i + 1, req, visit);
   }
 
@@ -91,6 +92,7 @@ class SegTreeSearch final : public NodeSearch {
   std::size_t capacity_ = 1;
   std::vector<std::int64_t> cpu_;
   std::vector<std::int64_t> mem_;
+  std::vector<std::int64_t> gpu_;
 };
 
 }  // namespace

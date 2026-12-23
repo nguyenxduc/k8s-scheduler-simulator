@@ -21,14 +21,15 @@ std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return a <= 0 ? 0 : a / 
 std::vector<std::uint32_t> greedy_cover(std::span<const NodeType> types, Resources demand, std::uint32_t cap) {
   std::vector<std::uint32_t> counts(types.size(), 0);
   Resources max_type;
-  for (const NodeType& t : types) {
-    max_type.cpu_m = std::max(max_type.cpu_m, t.allocatable.cpu_m);
-    max_type.mem_mib = std::max(max_type.mem_mib, t.allocatable.mem_mib);
-  }
-  for (std::uint32_t added = 0; added < cap && (demand.cpu_m > 0 || demand.mem_mib > 0); ++added) {
+  for (const NodeType& t : types) max_type = max_each(max_type, t.allocatable);
+  for (std::uint32_t added = 0; added < cap && !fits_in(demand, {}); ++added) {
+    // GPUs first: few types have them, and those types bring CPU and memory along.
+    const bool gpu = demand.gpu > 0;
     // Dominant = the larger share of the biggest node: D.cpu / max_cpu >= D.mem / max_mem.
     const bool cpu = demand.cpu_m * max_type.mem_mib >= demand.mem_mib * max_type.cpu_m;
-    auto amount = [cpu](const NodeType& t) { return cpu ? t.allocatable.cpu_m : t.allocatable.mem_mib; };
+    auto amount = [cpu, gpu](const NodeType& t) {
+      return gpu ? t.allocatable.gpu : cpu ? t.allocatable.cpu_m : t.allocatable.mem_mib;
+    };
     std::optional<std::size_t> best;
     for (std::size_t i = 0; i < types.size(); ++i) {
       if (amount(types[i]) <= 0) continue;
@@ -40,8 +41,7 @@ std::vector<std::uint32_t> greedy_cover(std::span<const NodeType> types, Resourc
     }
     if (!best) break;
     ++counts[*best];
-    demand.cpu_m = std::max<std::int64_t>(0, demand.cpu_m - types[*best].allocatable.cpu_m);
-    demand.mem_mib = std::max<std::int64_t>(0, demand.mem_mib - types[*best].allocatable.mem_mib);
+    demand = max_each({}, demand - types[*best].allocatable);
   }
   return counts;
 }
@@ -55,46 +55,57 @@ std::int64_t min_cover_cost_dp(std::span<const NodeType> types, Resources demand
   const std::int64_t need_c = ceil_div(demand.cpu_m, dp.autoscale_cpu_unit_m);
   const std::int64_t need_m = ceil_div(demand.mem_mib, dp.autoscale_mem_unit_mib);
   // Checked by division before multiplying, so a huge demand cannot wrap the table size.
-  if (need_c >= dp.max_cells || need_m >= dp.max_cells || need_c + 1 > dp.max_cells / (need_m + 1)) {
+  const std::int64_t need_g = std::max<std::int64_t>(0, demand.gpu);  // whole devices: no unit
+  const std::int64_t depth = need_g + 1;
+  if (need_c >= dp.max_cells || need_m >= dp.max_cells || need_g >= dp.max_cells ||
+      need_m + 1 > dp.max_cells / depth || need_c + 1 > dp.max_cells / ((need_m + 1) * depth)) {
     too_large = true;
     return -1;
   }
-  const std::int64_t cols = need_m + 1;
-  std::vector<std::int64_t> tc(types.size()), tm(types.size());
+  const std::int64_t cols = (need_m + 1) * depth;
+  std::vector<std::int64_t> tc(types.size()), tm(types.size()), tg(types.size());
   for (std::size_t t = 0; t < types.size(); ++t) {
     tc[t] = types[t].allocatable.cpu_m / dp.autoscale_cpu_unit_m;
     tm[t] = types[t].allocatable.mem_mib / dp.autoscale_mem_unit_mib;
+    tg[t] = types[t].allocatable.gpu;
   }
 
   constexpr std::int64_t kInf = std::numeric_limits<std::int64_t>::max() / 4;
   const std::size_t cells = static_cast<std::size_t>((need_c + 1) * cols);
   std::vector<std::int64_t> cost(cells, kInf);
   std::vector<std::uint32_t> choice(cells, 0);
-  auto at = [cols](std::int64_t c, std::int64_t m) { return static_cast<std::size_t>(c * cols + m); };
+  auto at = [cols, depth](std::int64_t c, std::int64_t m, std::int64_t g) {
+    return static_cast<std::size_t>(std::max<std::int64_t>(0, c) * cols + std::max<std::int64_t>(0, m) * depth +
+                                    std::max<std::int64_t>(0, g));
+  };
   cost[0] = 0;
-  // Every dependency (c - tc, m - tm) comes earlier in row-major order, as long as the type
+  // Every dependency (c - tc, m - tm, g - tg) comes earlier in row-major order, as long as the type
   // reduces some remaining demand; a type that reduces nothing would point a cell at itself.
   for (std::int64_t c = 0; c <= need_c; ++c) {
     for (std::int64_t m = 0; m <= need_m; ++m) {
-      if (c == 0 && m == 0) continue;
-      for (std::size_t t = 0; t < types.size(); ++t) {
-        if (!((c > 0 && tc[t] > 0) || (m > 0 && tm[t] > 0))) continue;
-        const std::int64_t prev = cost[at(std::max<std::int64_t>(0, c - tc[t]), std::max<std::int64_t>(0, m - tm[t]))];
-        if (prev < kInf && prev + types[t].hourly_cost_cents < cost[at(c, m)]) {
-          cost[at(c, m)] = prev + types[t].hourly_cost_cents;
-          choice[at(c, m)] = static_cast<std::uint32_t>(t);
+      for (std::int64_t g = 0; g <= need_g; ++g) {
+        if (c == 0 && m == 0 && g == 0) continue;
+        const std::size_t here = at(c, m, g);
+        for (std::size_t t = 0; t < types.size(); ++t) {
+          if (!((c > 0 && tc[t] > 0) || (m > 0 && tm[t] > 0) || (g > 0 && tg[t] > 0))) continue;
+          const std::int64_t prev = cost[at(c - tc[t], m - tm[t], g - tg[t])];
+          if (prev < kInf && prev + types[t].hourly_cost_cents < cost[here]) {
+            cost[here] = prev + types[t].hourly_cost_cents;
+            choice[here] = static_cast<std::uint32_t>(t);
+          }
         }
       }
     }
   }
-  if (cost[at(need_c, need_m)] >= kInf) return -1;
-  for (std::int64_t c = need_c, m = need_m; c > 0 || m > 0;) {
-    const std::uint32_t t = choice[at(c, m)];
+  if (cost.back() >= kInf) return -1;  // the last cell is the full demand
+  for (std::int64_t c = need_c, m = need_m, g = need_g; c > 0 || m > 0 || g > 0;) {
+    const std::uint32_t t = choice[at(c, m, g)];
     ++counts_out[t];
     c = std::max<std::int64_t>(0, c - tc[t]);
     m = std::max<std::int64_t>(0, m - tm[t]);
+    g = std::max<std::int64_t>(0, g - tg[t]);
   }
-  return cost[at(need_c, need_m)];
+  return cost.back();
 }
 
 bool type_can_host(const NodeType& type, const Pod& pod) {
@@ -134,10 +145,7 @@ ScaleUpPlan plan_over(std::span<const NodeType> types, std::span<const Resources
     pods.push_back(r);
     demand += r;
   }
-  for (const NodeType& t : types) {
-    reference.cpu_m = std::max(reference.cpu_m, t.allocatable.cpu_m);
-    reference.mem_mib = std::max(reference.mem_mib, t.allocatable.mem_mib);
-  }
+  for (const NodeType& t : types) reference = max_each(reference, t.allocatable);
   if (pods.empty() || max_new_nodes == 0) return plan;
 
   std::vector<std::uint32_t> counts;
