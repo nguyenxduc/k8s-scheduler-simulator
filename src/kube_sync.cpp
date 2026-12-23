@@ -55,13 +55,10 @@ std::vector<std::string> LineBuffer::feed(std::string_view bytes) {
   return lines;
 }
 
-KubeSync::KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff,
-                   std::chrono::milliseconds idle_timeout)
-    : pg_(pg), initial_backoff_(initial_backoff), backoff_{initial_backoff, initial_backoff} {
-  // Plain HTTP to `kubectl proxy` only: it does TLS and authentication, ksim holds no credentials.
-  std::string_view u = proxy_url;
+ProxyAddress parse_proxy_url(const std::string& url) {
+  std::string_view u = url;
   const auto bad = [&] {
-    throw InputError("kube proxy URL must be http://host:port (the address of kubectl proxy), got '" + proxy_url + "'");
+    throw InputError("kube proxy URL must be http://host:port (the address of kubectl proxy), got '" + url + "'");
   };
   if (!u.starts_with("http://")) bad();
   u.remove_prefix(7);
@@ -76,9 +73,19 @@ KubeSync::KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseco
   } else if (host.find_first_of("/@?#:[] \t") != std::string_view::npos) {
     bad();
   }
-  const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), port_);
-  if (port.empty() || ec != std::errc() || end != port.data() + port.size() || port_ < 1 || port_ > 65535) bad();
-  host_ = host;
+  ProxyAddress out;
+  const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), out.port);
+  if (port.empty() || ec != std::errc() || end != port.data() + port.size() || out.port < 1 || out.port > 65535) bad();
+  out.host = host;
+  return out;
+}
+
+KubeSync::KubeSync(KubeSink& sink, std::string proxy_url, std::chrono::milliseconds initial_backoff,
+                   std::chrono::milliseconds idle_timeout)
+    : sink_(sink), initial_backoff_(initial_backoff), backoff_{initial_backoff, initial_backoff} {
+  const ProxyAddress proxy = parse_proxy_url(proxy_url);
+  host_ = proxy.host;
+  port_ = proxy.port;
   for (auto& c : clients_) {
     c = std::make_unique<httplib::Client>(host_, port_);
     c->set_connection_timeout(5);
@@ -95,7 +102,7 @@ void KubeSync::start() {
     if (started_) return;
     started_ = true;
   }
-  pg_.set_sync_connected(true);
+  sink_.set_sync_connected(true);
   threads_[kNodes] = std::thread(&KubeSync::run, this, kNodes);
   threads_[kPods] = std::thread(&KubeSync::run, this, kPods);
 }
@@ -116,8 +123,8 @@ void KubeSync::stop() {
     if (cv_.wait_for(lock, std::chrono::milliseconds(10), [&] { return exited_ == 2; })) break;
   }
   for (auto& t : threads_) t.join();
-  pg_.live_clear();
-  pg_.set_sync_connected(false);
+  sink_.live_clear();
+  sink_.set_sync_connected(false);
   std::lock_guard lock(mu_);
   state_ = {"disconnected", "disconnected"};
   count_ = {0, 0};
@@ -196,7 +203,7 @@ bool KubeSync::list(Kind k, std::string& rv) {
     return false;
   };
   // Paged so no response holds the whole cluster. The relist applies only once the last page is
-  // in: a failed page leaves the playground and rv as they were.
+  // in: a failed page leaves the sink and rv as they were.
   for (int attempt = 0; attempt < 3; ++attempt) {
     std::vector<KubeNode> nodes;
     std::vector<KubePod> pods;
@@ -243,7 +250,7 @@ bool KubeSync::list(Kind k, std::string& rv) {
       cv_.wait(lock, [&] { return nodes_listed_ || stopping_.load(); });
       if (stopping_) return false;
     }
-    for (std::string& n : k == kNodes ? pg_.live_replace_nodes(nodes) : pg_.live_replace_pods(pods)) notes.push_back(std::move(n));
+    for (std::string& n : k == kNodes ? sink_.live_replace_nodes(nodes) : sink_.live_replace_pods(pods)) notes.push_back(std::move(n));
     rv = page_rv;
     known_[k] = std::move(known);
     for (std::string& n : notes) ignore(std::move(n));
@@ -316,19 +323,19 @@ bool KubeSync::apply_line(Kind k, const std::string& line, std::string& rv, Watc
     if (type == "ADDED" || type == "MODIFIED") {
       if (k == kNodes) {
         const KubeNode n = map_node(obj);
-        pg_.live_upsert_node(n);
+        sink_.live_upsert_node(n);
         known_[k].insert(n.uid);
       } else {
         const KubePod p = map_pod(obj);
         for (const std::string& rule : p.ignored) ignore(p.ns + "/" + p.name + ": " + rule);
-        pg_.live_upsert_pod(p);
+        sink_.live_upsert_pod(p);
         if (p.phase == "Succeeded" || p.phase == "Failed") known_[k].erase(p.uid);
         else known_[k].insert(p.uid);
       }
     } else if (type == "DELETED") {
       const std::string uid = meta(obj, "uid");
-      if (k == kNodes) pg_.live_delete_node(uid);
-      else pg_.live_delete_pod(uid);
+      if (k == kNodes) sink_.live_delete_node(uid);
+      else sink_.live_delete_pod(uid);
       known_[k].erase(uid);
     } else if (type != "BOOKMARK") {
       ignore(kind + " watch: unknown event type '" + clip(type) + "'");

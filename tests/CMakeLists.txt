@@ -20,6 +20,8 @@ add_executable(ksim_tests
   test_framework.cpp
   test_node_affinity.cpp
   test_gpu.cpp
+  test_telemetry.cpp
+  test_live_scheduler.cpp
   test_autoscaler.cpp
   test_explain.cpp
   test_kube_mapping.cpp

@@ -202,18 +202,6 @@ PodIn parse_pod(const json& j) {
   return p;
 }
 
-// Fields a live pod update can change that matter to scheduling.
-bool same_spec(const Pod& a, const Pod& b) {
-  return a.requests == b.requests && a.priority == b.priority && a.labels == b.labels && a.node_selector == b.node_selector &&
-         a.node_affinity == b.node_affinity && a.tolerations == b.tolerations && a.anti_affinity == b.anti_affinity;
-}
-
-// Node fields a live node update can change.
-bool same_node(const Node& n, const NodeSpec& s) {
-  return n.allocatable == s.allocatable && n.labels == s.labels && n.taints == s.taints && n.schedulable == s.schedulable &&
-         n.max_pods == s.max_pods;
-}
-
 // Total for `node` in an ascending (node, total) list, if it was scored.
 std::optional<std::int64_t> total_on(const std::vector<std::pair<NodeId, std::int64_t>>& scored, NodeId node) {
   const auto it = std::lower_bound(scored.begin(), scored.end(), node, [](const auto& e, NodeId id) { return e.first < id; });

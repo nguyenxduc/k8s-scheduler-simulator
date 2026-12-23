@@ -65,7 +65,7 @@ jobs:
           key: deps-tsan-${{ hashFiles('CMakeLists.txt') }}
       - run: cmake --preset tsan
       - run: cmake --build --preset tsan
-      - run: ctest --preset tsan -R "ThreadPool|Deterministic|KubeSync|Server|Playground"
+      - run: ctest --preset tsan -R "Pool|Live|Deterministic|KubeSync|Server|Playground|Cli|JsonLog"
 
   windows:
     runs-on: windows-2022

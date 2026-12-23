@@ -165,6 +165,10 @@ constexpr const char* kRequired = "requiredDuringSchedulingIgnoredDuringExecutio
 constexpr const char* kPreferred = "preferredDuringSchedulingIgnoredDuringExecution";
 
 void map_affinity(const json& aff, KubePod& out) {
+  const auto refuse = [&](const std::string& rule) {
+    out.ignored.push_back(rule);
+    out.unsupported.push_back(rule);
+  };
   if (const auto& na = sub(aff, "nodeAffinity"); !na.empty()) {
     const auto term = [&](const json& t) {
       NodeTerm reqs;
@@ -180,7 +184,7 @@ void map_affinity(const json& aff, KubePod& out) {
       const json& terms = objects(sub(na, kRequired), "nodeSelectorTerms");
       const bool by_field = std::any_of(terms.begin(), terms.end(), [](const json& t) { return !objects(t, "matchFields").empty(); });
       if (terms.empty() || by_field) {
-        out.ignored.push_back(by_field ? "nodeAffinity matchFields" : "nodeAffinity");
+        refuse(by_field ? "nodeAffinity matchFields" : "nodeAffinity");
       } else {
         for (const json& t : terms) out.pod.node_affinity.required.push_back(term(t));
       }
@@ -192,7 +196,7 @@ void map_affinity(const json& aff, KubePod& out) {
     }
   }
   if (const auto& pa = sub(aff, "podAffinity"); !pa.empty()) {
-    if (pa.contains(kRequired)) out.ignored.push_back("podAffinity");
+    if (pa.contains(kRequired)) refuse("podAffinity");
     if (pa.contains(kPreferred)) out.ignored.push_back("preferredDuringScheduling podAffinity");
   }
   const auto& anti = sub(aff, "podAntiAffinity");
@@ -201,7 +205,7 @@ void map_affinity(const json& aff, KubePod& out) {
   const auto& terms = objects(anti, kRequired);
   const std::string desc = "podAntiAffinity: " + std::to_string(terms.size()) + (terms.size() == 1 ? " term" : " terms");
   if (terms.size() != 1) {
-    if (!terms.empty()) out.ignored.push_back(desc);
+    if (!terms.empty()) refuse(desc);
     return;
   }
   const auto& t = terms[0];
@@ -212,11 +216,43 @@ void map_affinity(const json& aff, KubePod& out) {
                       !t.contains("namespaceSelector") &&
                       (key == "kubernetes.io/hostname" || key == "topology.kubernetes.io/zone");
   if (!simple) {
-    out.ignored.push_back(desc);
+    refuse(desc);
     return;
   }
   out.pod.anti_affinity =
       AntiAffinity{key == "kubernetes.io/hostname" ? "hostname" : "zone", {ml.begin().key(), ml.begin()->get<std::string>()}};
+}
+
+// Hard rules outside `affinity` that the engine has no notion of.
+void find_unsupported(const json& spec, KubePod& out) {
+  const auto refuse = [&](std::string rule) {
+    if (std::find(out.unsupported.begin(), out.unsupported.end(), rule) == out.unsupported.end()) out.unsupported.push_back(std::move(rule));
+  };
+  for (const char* list : {"containers", "initContainers"}) {
+    for (const json& c : objects(spec, list)) {
+      for (const auto& [name, amount] : sub(sub(c, "resources"), "requests").items()) {
+        if (name != "cpu" && name != "memory" && name != "nvidia.com/gpu") refuse("resource " + name);
+      }
+      for (const json& port : objects(c, "ports")) {
+        if (port.value("hostPort", 0) != 0) refuse("hostPort");
+      }
+    }
+  }
+  if (!sub(spec, "resources").empty()) refuse("pod-level resources");
+  for (const json& c : objects(spec, "topologySpreadConstraints")) {
+    if (str(c, "whenUnsatisfiable") != "ScheduleAnyway") refuse("topologySpreadConstraints");
+  }
+  for (const json& v : objects(spec, "volumes")) {
+    if (v.contains("persistentVolumeClaim") || v.contains("ephemeral")) refuse("volume claims");
+  }
+  for (const json& t : objects(spec, "tolerations")) {
+    const std::string op = str(t, "operator"), effect = str(t, "effect");
+    if (!op.empty() && op != "Equal" && op != "Exists") refuse("toleration operator " + op);
+    // map_pod widens this one to both effects.
+    if (str(t, "key").empty() && (effect == "NoSchedule" || effect == "NoExecute")) refuse("toleration of every " + effect + " taint");
+  }
+  if (!objects(spec, "schedulingGates").empty()) refuse("schedulingGates");
+  if (!objects(spec, "resourceClaims").empty()) refuse("resourceClaims");
 }
 
 template <class F>
@@ -271,6 +307,8 @@ KubePod map_pod(const json& obj) {
     if (p.name.empty()) throw InputError("pod without metadata.name");
     p.phase = sub(obj, "status").value("phase", "Pending");
     if (const std::string nn = str(spec, "nodeName"); !nn.empty()) p.node_name = nn;
+    p.scheduler_name = str(spec, "schedulerName");
+    p.deleting = !str(meta, "deletionTimestamp").empty();
     p.pod.labels = string_map(sub(meta, "labels"));
     p.pod.node_selector = string_map(sub(spec, "nodeSelector"));
     if (const auto it = spec.find("priority"); it != spec.end() && !it->is_null()) {
@@ -298,6 +336,7 @@ KubePod map_pod(const json& obj) {
       init_max = max_each(init_max, r);
     }
     p.pod.requests = max_each(sum, init_max);
+    p.pod.requests += parse_resources(sub(spec, "overhead"), true);  // the RuntimeClass's own cost
 
     for (const auto& t : objects(spec, "tolerations")) {
       const std::string key = str(t, "key"), effect = str(t, "effect");
@@ -314,6 +353,7 @@ KubePod map_pod(const json& obj) {
       if (no_execute) p.pod.tolerations.push_back({key + kNoExecute, value});
     }
     map_affinity(sub(spec, "affinity"), p);
+    find_unsupported(spec, p);
     return p;
   });
 }

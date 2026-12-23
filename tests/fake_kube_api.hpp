@@ -1,7 +1,8 @@
 #pragma once
 
 // Test double for `kubectl proxy`: a cpp-httplib server on 127.0.0.1 and an ephemeral port that
-// answers list and watch requests for nodes and pods from a script, and logs every request.
+// answers list and watch requests for nodes and pods from a script, accepts bindings, and logs
+// every request.
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -36,6 +37,8 @@ class FakeKubeApi {
     });
     svr_.Get("/api/v1/nodes", [this](const httplib::Request& req, httplib::Response& res) { serve("nodes", req, res); });
     svr_.Get("/api/v1/pods", [this](const httplib::Request& req, httplib::Response& res) { serve("pods", req, res); });
+    svr_.Post(R"(/api/v1/namespaces/([^/]+)/pods/([^/]+)/binding)",
+              [this](const httplib::Request& req, httplib::Response& res) { bind(req, res); });
     port_ = svr_.bind_to_any_port("127.0.0.1");
     thread_ = std::thread([this] { svr_.listen_after_bind(); });
     svr_.wait_until_ready();
@@ -67,6 +70,22 @@ class FakeKubeApi {
   void fail_list_page(const std::string& kind, std::size_t page, int status, std::size_t times = SIZE_MAX) {
     std::lock_guard lock(mu_);
     fail_[kind] = {page, status, times};
+  }
+
+  struct Binding {
+    std::string ns, pod;  // from the path
+    nlohmann::json body;
+  };
+  // Every binding request received, refused ones included.
+  std::vector<Binding> bindings() const {
+    std::lock_guard lock(mu_);
+    return bindings_;
+  }
+  // The next `times` bindings are refused with this HTTP status.
+  void fail_bindings(int status, std::size_t times) {
+    std::lock_guard lock(mu_);
+    bind_status_ = status;
+    bind_failures_ = times;
   }
 
   // Raw bytes for the watch stream of `kind`; each call is written as one HTTP chunk. Bytes
@@ -163,6 +182,31 @@ class FakeKubeApi {
     std::size_t times = 0;
   };
 
+  // As the API server: refuses, or sets nodeName on the listed pod and tells the watch.
+  void bind(const httplib::Request& req, httplib::Response& res) {
+    const std::string ns = req.matches[1], name = req.matches[2];
+    const nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+    nlohmann::json confirmed;
+    {
+      std::lock_guard lock(mu_);
+      bindings_.push_back({ns, name, body});
+      if (bind_failures_ > 0) {
+        --bind_failures_;
+        res.status = bind_status_;
+        res.set_content(R"({"kind":"Status","status":"Failure","message":"refused by the test"})", "application/json");
+        return;
+      }
+      for (nlohmann::json& pod : lists_["pods"].items) {
+        if (pod["metadata"]["namespace"] != ns || pod["metadata"]["name"] != name) continue;
+        pod["spec"]["nodeName"] = body["target"]["name"];
+        confirmed = pod;
+      }
+    }
+    if (!confirmed.is_null()) push_event("pods", "MODIFIED", confirmed);
+    res.status = 201;
+    res.set_content(R"({"kind":"Status","status":"Success"})", "application/json");
+  }
+
   void serve(const std::string& kind, const httplib::Request& req, httplib::Response& res) {
     std::unique_lock lock(mu_);
     if (req.get_param_value("watch") != "true") {
@@ -227,6 +271,9 @@ class FakeKubeApi {
   std::map<std::string, std::uint64_t> dropped_upto_;  // streams with gen <= this are cut
   std::map<std::string, std::uint64_t> ended_upto_;    // streams with gen <= this are ended cleanly
   std::vector<Request> log_;
+  std::vector<Binding> bindings_;
+  int bind_status_ = 0;
+  std::size_t bind_failures_ = 0;
   httplib::Server svr_;
   int port_ = 0;
   std::thread thread_;

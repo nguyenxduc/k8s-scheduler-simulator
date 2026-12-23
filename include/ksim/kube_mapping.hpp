@@ -30,6 +30,11 @@ struct KubePod {
   std::optional<std::string> node_name;
   Pod pod;
   std::vector<std::string> ignored;  // scheduling constraints the engine does not model
+  // Hard rules among those, plus the ones that only matter when binding for real (volumes, host
+  // ports, ...). A placement that ignores one could break it, so `ksim schedule` leaves the pod alone.
+  std::vector<std::string> unsupported;
+  std::string scheduler_name;  // spec.schedulerName
+  bool deleting = false;       // has a deletionTimestamp
 };
 
 KubeNode map_node(const nlohmann::json& obj);  // allocatable rounds down

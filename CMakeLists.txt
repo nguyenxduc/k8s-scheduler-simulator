@@ -58,6 +58,8 @@ add_library(ksim_core STATIC
   src/task_pool.cpp
   src/framework.cpp
   src/node_affinity.cpp
+  src/telemetry.cpp
+  src/live_scheduler.cpp
   src/autoscaler.cpp
   src/kube_mapping.cpp
   src/playground.cpp

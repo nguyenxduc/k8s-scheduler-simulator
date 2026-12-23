@@ -1,14 +1,19 @@
 #include "cli.hpp"
 
+#include "fake_kube_api.hpp"
 #include "ksim/trace.hpp"
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -105,6 +110,47 @@ TEST_F(CliTest, ServeUsageListed) {
                   "--web-dir", kSrc + "/web"});
   EXPECT_EQ(r.code, 2);
   EXPECT_NE(r.err.find("missing.json"), std::string::npos) << r.err;
+}
+
+TEST_F(CliTest, ScheduleChecksItsFlags) {
+  EXPECT_NE(cli({"--help"}).out.find("ksim schedule --api URL"), std::string::npos);
+  const std::string api = "http://127.0.0.1:1";
+  for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{
+           {"schedule"},
+           {"schedule", "--api", "https://example.com:443"},
+           {"schedule", "--api", api, "--threads", "0"},
+           {"schedule", "--api", api, "--bind-workers", "0"},
+           {"schedule", "--api", api, "--metrics-port", "70000"},
+           {"schedule", "--api", api, "--drain-ms", "-1"},
+           {"schedule", "--api", api, "--scheduler-name", ""},
+           {"schedule", "--api", api, "--scheduler-name", "default-scheduler"},
+           {"schedule", "--api", api, "--strategy", path("missing.json")}}) {
+    EXPECT_EQ(cli(bad).code, 2) << bad.back();
+  }
+}
+
+// Both long-running commands must end by themselves, with exit code 0, on SIGINT and SIGTERM.
+TEST_F(CliTest, SignalsStopTheLongRunningCommands) {
+  using namespace std::chrono_literals;
+  ksim::test::FakeKubeApi api;
+  api.set_list("nodes", {}, "1");
+  api.set_list("pods", {}, "1");
+  const std::vector<std::string> schedule = {"schedule", "--api", api.url(), "--metrics-port", "0"};
+  const std::vector<std::string> serve = {"serve", "--port", "0", "--cluster", kSrc + "/examples/cluster.json", "--strategy",
+                                          kSrc + "/examples/strategy-default.json", "--web-dir", kSrc + "/web", "--kube-proxy", api.url()};
+  for (const auto& [args, signal] : {std::pair{schedule, SIGTERM}, std::pair{serve, SIGINT}}) {
+    const std::uint64_t before = api.streams("pods");
+    auto done = std::async(std::launch::async, [&args = args] { return cli(args); });
+    while (api.streams("pods") == before && done.wait_for(2ms) != std::future_status::ready) {
+    }  // it is up, and its handlers were installed before the sync began
+    std::raise(signal);
+    ASSERT_EQ(done.wait_for(10s), std::future_status::ready) << args[0];
+    const CliRun r = done.get();
+    EXPECT_EQ(r.code, 0) << r.err;
+    if (args[0] == "schedule") {
+      EXPECT_NE(r.err.find("\"msg\":\"stopped\""), std::string::npos) << r.err;
+    }
+  }
 }
 
 TEST_F(CliTest, CompareTable) {

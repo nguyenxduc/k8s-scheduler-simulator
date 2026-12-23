@@ -66,3 +66,24 @@ TEST_F(SchedulingQueueTest, PodNotReadyBeforeBackoff) {
   EXPECT_TRUE(queue.pop_ready(999).empty());
   EXPECT_EQ(queue.pop_ready(1000), (std::vector<PodId>{p}));
 }
+
+TEST_F(SchedulingQueueTest, RetryLaterBacksOffWithoutAClusterChange) {
+  PodId p = add(0, 0);
+  queue.retry_later(p, 100);
+  EXPECT_EQ(queue.next_backoff_ready(), 1100);
+  EXPECT_TRUE(queue.pop_ready(1099).empty());
+  EXPECT_EQ(queue.pop_ready(1100), (std::vector<PodId>{p}));
+  queue.retry_later(p, 1100);
+  EXPECT_EQ(queue.next_backoff_ready(), 3100);  // the delay doubled
+}
+
+TEST_F(SchedulingQueueTest, RemoveTakesThePodOutOfEveryQueueAndForgetsFailures) {
+  PodId active = add(0, 0), parked = add(0, 0), waiting = add(0, 0);
+  queue.add(active);
+  queue.mark_unschedulable(parked);
+  queue.retry_later(waiting, 0);
+  for (PodId p : {active, parked, waiting}) queue.remove(p);
+  EXPECT_EQ(queue.pending_count(), 0u);
+  queue.retry_later(waiting, 0);
+  EXPECT_EQ(queue.next_backoff_ready(), 1000);  // as after a first failure
+}

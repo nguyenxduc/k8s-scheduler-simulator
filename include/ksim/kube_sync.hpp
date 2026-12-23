@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ksim/playground.hpp"
+#include "ksim/kube_sink.hpp"
 
 #include <array>
 #include <atomic>
@@ -48,15 +48,23 @@ class LineBuffer {
   std::string tail_;
 };
 
+struct ProxyAddress {
+  std::string host;
+  int port = 0;
+};
+// "http://host:port" (a trailing '/' is allowed); anything else throws InputError. Plain HTTP
+// only: `kubectl proxy` does TLS and authentication, ksim holds no credentials.
+ProxyAddress parse_proxy_url(const std::string& url);
+
 // Follows a real cluster through `kubectl proxy` (plain HTTP): list-then-watch, one thread for
-// nodes and one for pods, feeding the playground's live objects. Sends GET only and never
+// nodes and one for pods, feeding a KubeSink. Sends GET only and never
 // touches credentials. A KubeSync runs once: start() after stop() does nothing.
 class KubeSync {
  public:
-  // proxy_url is "http://host:port" (a trailing '/' is allowed); anything else throws InputError.
+  // proxy_url: see parse_proxy_url().
   // A request that receives nothing for idle_timeout fails (a frozen proxy); watches ask the
   // server to end them after 50 s, so a quiet but healthy watch ends cleanly before that.
-  KubeSync(Playground& pg, std::string proxy_url, std::chrono::milliseconds initial_backoff = std::chrono::seconds(1),
+  KubeSync(KubeSink& sink, std::string proxy_url, std::chrono::milliseconds initial_backoff = std::chrono::seconds(1),
            std::chrono::milliseconds idle_timeout = std::chrono::seconds(60));
   ~KubeSync();  // stops and joins
   KubeSync(const KubeSync&) = delete;
@@ -79,7 +87,7 @@ class KubeSync {
   void ignore(std::string what);
   void sleep_backoff(std::chrono::milliseconds d);  // wakes early on stop()
 
-  Playground& pg_;
+  KubeSink& sink_;
   std::string host_;
   int port_ = 0;
   std::chrono::milliseconds initial_backoff_;

@@ -30,6 +30,15 @@ void SchedulingQueue::mark_unschedulable(PodId pod) {
   unschedulable_.insert(pod);
 }
 
+void SchedulingQueue::retry_later(PodId pod, SimTime now) { backoff_.emplace(now + backoff_delay(++attempts_[pod]), pod); }
+
+void SchedulingQueue::remove(PodId pod) {
+  std::erase(active_, pod);
+  if (attempts_.erase(pod) == 0) return;  // never failed, so it is in neither of the others
+  unschedulable_.erase(pod);
+  std::erase_if(backoff_, [pod](const auto& entry) { return entry.second == pod; });
+}
+
 void SchedulingQueue::on_cluster_change(SimTime now) {
   for (PodId pod : unschedulable_) backoff_.emplace(now + backoff_delay(attempts_[pod]), pod);
   unschedulable_.clear();

@@ -226,3 +226,52 @@ TEST(KubeMapping, SidecarInitContainersAddToRequests) {
                                              {{"name", "proxy"}, {"restartPolicy", "Always"}, {"resources", req("200m", "100Mi")}}});
   EXPECT_EQ(map_pod(j).pod.requests, (Resources{1000, 300}));
 }
+
+TEST(KubeMapping, SchedulerNameDeletionAndOverhead) {
+  auto j = load("pod.json");
+  const KubePod before = map_pod(j);
+  EXPECT_FALSE(before.deleting);
+  j["spec"]["schedulerName"] = "cpp-scheduler";
+  j["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z";
+  j["spec"]["overhead"] = {{"cpu", "250m"}, {"memory", "120Mi"}};
+  const KubePod p = map_pod(j);
+  EXPECT_EQ(p.scheduler_name, "cpp-scheduler");
+  EXPECT_TRUE(p.deleting);
+  EXPECT_EQ(p.pod.requests - before.pod.requests, (Resources{250, 120}));
+}
+
+// Every hard rule ksim does not model, one at a time: none may slip through to a real binding.
+TEST(KubeMapping, HardRulesOutsideTheModelAreUnsupported) {
+  const auto parse = [](const char* text) { return nlohmann::json::parse(text); };
+  const nlohmann::json plain = parse(R"({"metadata":{"name":"p"},"spec":{"containers":[
+      {"name":"c","resources":{"requests":{"cpu":"1","memory":"1Gi","nvidia.com/gpu":"1"}},"ports":[{"containerPort":80}]}],
+      "volumes":[{"name":"v","emptyDir":{}}],
+      "tolerations":[{"operator":"Exists"},{"key":"a","operator":"Exists","effect":"NoSchedule"}],
+      "topologySpreadConstraints":[{"whenUnsatisfiable":"ScheduleAnyway"}],
+      "affinity":{"podAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[]}}}})");
+  EXPECT_TRUE(map_pod(plain).unsupported.empty());
+
+  const std::pair<const char*, const char*> cases[] = {
+      {R"({"spec":{"topologySpreadConstraints":[{"whenUnsatisfiable":"DoNotSchedule"}]}})", "topologySpreadConstraints"},
+      {R"({"spec":{"volumes":[{"persistentVolumeClaim":{"claimName":"x"}}]}})", "volume claims"},
+      {R"({"spec":{"volumes":[{"ephemeral":{}}]}})", "volume claims"},
+      {R"({"spec":{"containers":[{"ports":[{"hostPort":80}]}]}})", "hostPort"},
+      {R"({"spec":{"initContainers":[{"resources":{"requests":{"example.com/fpga":"1"}}}]}})", "resource example.com/fpga"},
+      {R"({"spec":{"containers":[{"resources":{"requests":{"ephemeral-storage":"1Gi"}}}]}})", "resource ephemeral-storage"},
+      {R"({"spec":{"resources":{"requests":{"cpu":"4"}}}})", "pod-level resources"},
+      {R"({"spec":{"schedulingGates":[{"name":"g"}]}})", "schedulingGates"},
+      {R"({"spec":{"resourceClaims":[{"name":"r"}]}})", "resourceClaims"},
+      {R"({"spec":{"tolerations":[{"key":"n","operator":"Gt","value":"5"}]}})", "toleration operator Gt"},
+      {R"({"spec":{"tolerations":[{"operator":"Exists","effect":"NoSchedule"}]}})", "toleration of every NoSchedule taint"},
+      {R"({"spec":{"affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{}]}}}})", "podAffinity"},
+      {R"({"spec":{"affinity":{"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"rack"}]}}}})",
+       "podAntiAffinity: 1 term"},
+      {R"({"spec":{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{}]}]}}}}})",
+       "nodeAffinity matchFields"},
+  };
+  for (const auto& [patch, rule] : cases) {
+    auto j = plain;
+    j.merge_patch(parse(patch));
+    EXPECT_EQ(map_pod(j).unsupported, std::vector<std::string>{rule}) << patch;
+  }
+}

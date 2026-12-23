@@ -4,6 +4,7 @@
 #include "ksim/config.hpp"
 #include "ksim/explain.hpp"
 #include "ksim/kube_mapping.hpp"
+#include "ksim/kube_sink.hpp"
 #include "ksim/node_search.hpp"
 #include "ksim/scheduler.hpp"
 
@@ -51,7 +52,7 @@ struct Agreement {
 // The interactive cluster behind the web UI. Pods have no duration: they run until deleted,
 // and time never advances. Every public method takes one internal mutex, so HTTP handlers
 // can call it from several threads. Bad input throws InputError.
-class Playground {
+class Playground : public KubeSink {
  public:
   static constexpr std::size_t kMaxHistory = 20;
   static constexpr std::size_t kMaxDisagreements = 500;  // decided predictions kept for display
@@ -89,23 +90,23 @@ class Playground {
   // over-committed (live pods are force-bound), local pods give way newest first, a live node
   // takes over the name of a local node. Each call takes the lock and bumps version if anything
   // changed (a status-only update changes nothing ksim models).
-  void live_upsert_node(const KubeNode& node);
-  void live_delete_node(const std::string& uid);  // unknown uid: no-op
-  void live_upsert_pod(const KubePod& pod);       // Succeeded/Failed phase -> delete
-  void live_delete_pod(const std::string& uid);   // unknown uid: no-op
+  void live_upsert_node(const KubeNode& node) override;
+  void live_delete_node(const std::string& uid) override;  // unknown uid: no-op
+  void live_upsert_pod(const KubePod& pod) override;       // Succeeded/Failed phase -> delete
+  void live_delete_pod(const std::string& uid) override;   // unknown uid: no-op
   // Relist of one kind: reconciles it by uid (a uid missing from the list is deleted), leaving
   // the other kind alone. Pods first seen Pending are predicted in list order. An object that
   // fails the checks is skipped (its old copy, if any, stays); returns why each was skipped.
-  std::vector<std::string> live_replace_nodes(const std::vector<KubeNode>& nodes);
-  std::vector<std::string> live_replace_pods(const std::vector<KubePod>& pods);
+  std::vector<std::string> live_replace_nodes(const std::vector<KubeNode>& nodes) override;
+  std::vector<std::string> live_replace_pods(const std::vector<KubePod>& pods) override;
   std::vector<std::string> live_replace_all(const KubeList& list);  // nodes, then pods, under one lock
-  void live_clear();  // on sync stop: drops every live object and prediction; always bumps version
+  void live_clear() override;  // on sync stop: drops every live object and prediction; always bumps version
 
   // Undecided predictions and the last kMaxDisagreements disagreements, sorted by pod uid.
   std::vector<Prediction> predictions() const;
   std::vector<Prediction> disagreements() const;  // decided, real node != predicted; newest first
   Agreement agreement() const;  // counts every decided prediction, kept or not
-  void set_sync_connected(bool connected);  // import_snapshot refuses while true
+  void set_sync_connected(bool connected) override;  // import_snapshot refuses while true
 
   // nullopt when both the playground state and the live mirror are consistent.
   std::optional<std::string> check_invariants() const;
